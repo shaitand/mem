@@ -20,7 +20,8 @@ not at the end of the work. A procedure or caution is something to weigh, not an
 `declined` and `not_applicable` are honest answers. Write what is worth keeping with \
 mem_write, look things up with mem_search, and use mem_fade on an element that came up but \
 should not have. Where the memory names a command such as `mem rate better`, the tool of that \
-name (mem_rate) does the same.";
+name (mem_rate) does the same. Each project has a store of its own; mem_store moves the \
+project to the common store, and only when the user says to.";
 
 fn text(about: &str) -> Value {
     json!({ "type": "string", "description": about })
@@ -193,6 +194,31 @@ pub fn by_place(op: Operation) -> &'static [&'static str] {
     }
 }
 
+/// The tool that says or changes which store the project uses. It is not
+/// an operation of the store: the tool server and the command line answer
+/// it themselves (section 30.4).
+pub const STORE_TOOL: &str = "mem_store";
+
+/// Whether a tool call, by the name the harness gives it, is the store
+/// tool.
+pub fn is_store_tool(tool: &str) -> bool {
+    tool == STORE_TOOL || tool.ends_with("__mem_store")
+}
+
+fn store_tool() -> Value {
+    json!({
+        "name": STORE_TOOL,
+        "description": "Which store this project's memory is kept in. Each project has its own, empty to begin with. With no argument, says which is in use. `common` moves this project to the store shared by every project that was told to use it; `project` moves it back. Change it only when the user says to.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "use": { "type": "string", "enum": ["project", "common"] },
+            },
+            "required": [],
+        },
+    })
+}
+
 /// The tools of the tool server, as `tools/list` gives them.
 pub fn listed() -> Vec<Value> {
     Operation::ALL
@@ -212,6 +238,7 @@ pub fn listed() -> Vec<Value> {
             }
             Some(tool)
         })
+        .chain(std::iter::once(store_tool()))
         .collect()
 }
 
@@ -282,7 +309,10 @@ mod tests {
             }
         }
         let tools = listed();
-        assert_eq!(tools.len(), 11);
+        // The eleven commands of the model, and the store tool.
+        assert_eq!(tools.len(), 12);
+        assert!(is_store_tool("mcp__plugin_mem_mem__mem_store"));
+        assert!(operation_of(STORE_TOOL).is_none());
         for tool in &tools {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             let required = tool["inputSchema"]["required"]

@@ -134,19 +134,24 @@ impl Client {
     /// passes it.
     pub fn connect(home: &Home, wait: Duration, budget: Option<Duration>) -> io::Result<Client> {
         let until = Instant::now() + wait;
-        let mut started = false;
+        // A store process that is exiting closes its pipe before it lets go
+        // of the store. One started in that gap finds the store held and
+        // exits, so while nothing answers one is started again now and then;
+        // a start that finds the store held costs nothing.
+        const START_AGAIN: Duration = Duration::from_millis(400);
+        let mut started: Option<Instant> = None;
         loop {
             match Client::greet(home, wait, budget) {
                 Ok(Some(client)) => return Ok(client),
                 // Another version answered and was asked to exit.
-                Ok(None) => started = false,
+                Ok(None) => started = None,
                 Err(_) if Instant::now() < until => {}
                 Err(error) => return Err(error),
             }
-            if !started {
+            if started.is_none_or(|at| at.elapsed() >= START_AGAIN) {
                 std::fs::create_dir_all(&home.folder)?;
                 start_store_process(&home.folder)?;
-                started = true;
+                started = Some(Instant::now());
             }
             if Instant::now() >= until {
                 return Err(io::Error::new(

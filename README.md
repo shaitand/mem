@@ -40,9 +40,28 @@ reads a folder marketplace in place:
 3. Run `claude plugin marketplace add <folder>` and then
    `claude plugin install mem@mem-local --scope user`.
 
-The store is kept in `.mem` in the user's profile folder on Windows, and in
-`$XDG_DATA_HOME/mem` or `~/.local/share/mem` elsewhere. `MEM_HOME` names
-another folder.
+On Linux the steps are the same; the program is `mem`, not `mem.exe`.
+
+## A store for each project
+
+What is true in one project may not be true in another, so every project
+begins with a store of its own and nothing in it. A project is the nearest
+folder at or above the working folder that holds `.git`, else the working
+folder itself.
+
+```
+mem store            # which store this project uses
+mem store common     # use the store shared by every project told to
+mem store project    # go back to the project's own store
+```
+
+The model has the same switch as the tool `mem_store`, and is told to use it
+only when you say so. Neither store is changed by a move.
+
+The stores are kept in `.mem` in the user's profile folder on Windows, and in
+`$XDG_DATA_HOME/mem` or `~/.local/share/mem` elsewhere: `projects/` holds one
+folder for each project and `common/` the common store. `MEM_STORES` names
+another folder for them. `MEM_HOME` names one store outright, for everything.
 
 ## Licence
 

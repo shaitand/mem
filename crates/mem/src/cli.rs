@@ -50,12 +50,14 @@ For the harness:
   mem mcp                                                (the tool server)
 
 For the user:
+  mem store [project|common]   which store this project uses, or a change of it
   mem serve [--stop]      the store process; it is started when needed
   mem stats | health | config | recompute
   mem backup [PATH] | export PATH | import PATH
 
 Any operation also takes --json JSON, its arguments as one object ('-' reads them
-from the input). MEM_HOME names the store's folder, MEM_SESSION the session.";
+from the input). Each project has a store of its own under the folder MEM_STORES
+names; MEM_HOME names one store for everything. MEM_SESSION names the session.";
 
 fn type_of(schema: Option<&Value>, key: &str) -> Option<String> {
     schema?["properties"][key]["type"]
@@ -345,6 +347,16 @@ pub fn run(words: &[String]) -> i32 {
             0
         }
         "serve" => serve_command(rest),
+        "store" => match crate::home::store_command(rest.first().map(String::as_str), None) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(message) => {
+                eprintln!("mem store: {message}");
+                2
+            }
+        },
         "mcp" => mcp::run(),
         "hook" => hook::run(rest),
         name => match Operation::from_name(name) {

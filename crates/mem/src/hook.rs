@@ -15,7 +15,7 @@
 
 use crate::client::{Caller, Client};
 use crate::files;
-use crate::home::{HOME_ENV, Home};
+use crate::home::{self, HOME_ENV, Home};
 use crate::tools;
 use mem_attention::calls::{CallKind, CallTest};
 use mem_attention::reader::{Reader, state_file_for};
@@ -289,6 +289,9 @@ fn work(event: Event, input: &Value, home: &Home, budget: Duration) -> Result<Do
                 _ => None,
             };
             match (event, calls.kind_of(tool, &tool_input)) {
+                // The store tool is neither a command of the store nor an
+                // action of the work.
+                _ if tools::is_store_tool(tool) => {}
                 (Event::PreTool, CallKind::Command(Some(op))) => {
                     // Announced, so that the command can take this session
                     // and this reply as its own (section 30.2). A tool of
@@ -380,6 +383,53 @@ fn work(event: Event, input: &Value, home: &Home, budget: Duration) -> Result<Do
     })
 }
 
+/// The store an event goes to, and the store the session has just left
+/// where it left one (section 30.4).
+///
+/// A prompt opens its turn in the store the project uses now, and that is
+/// recorded for the session; every later event of the turn goes to the
+/// recorded store, so that a turn ends where it began even when the
+/// project was told to use another store meanwhile.
+fn home_of(event: Event, input: &Value) -> Result<(Home, Option<Home>), String> {
+    if home::named_store().is_some() {
+        return Ok((Home::from_env()?, None));
+    }
+    let stores = home::stores_folder();
+    let folder = input["cwd"].as_str().map(Path::new);
+    let own = input.get("agent_id").is_none_or(Value::is_null);
+    let session = input["session_id"].as_str().filter(|_| own);
+    let was = session.and_then(|session| home::bound(&stores, session));
+    match (event, session, was) {
+        (Event::Prompt, Some(session), was) => {
+            let home = Home::for_folder(folder)?;
+            home::bind(&stores, session, &home.folder);
+            let left = was
+                .filter(|old| *old != home.folder)
+                .and_then(|old| Home::at(old).ok());
+            Ok((home, left))
+        }
+        (Event::SessionEnd, Some(session), Some(was)) => {
+            home::unbind(&stores, session);
+            Ok((Home::at(was)?, None))
+        }
+        (_, _, Some(was)) => Ok((Home::at(was)?, None)),
+        _ => Ok((Home::for_folder(folder)?, None)),
+    }
+}
+
+/// Ends a session in the store it has left, so that nothing of it is
+/// left open there.
+fn leave(left: &Home, input: &Value, budget: Duration) {
+    let Some(session) = input["session_id"].as_str() else {
+        return;
+    };
+    if let Ok(mut client) = Client::connect(left, budget, Some(budget)) {
+        let caller = Caller::session(Some(session.to_owned()));
+        let _ = client.ask(&caller, "end-session", json!({}));
+        client.bye();
+    }
+}
+
 /// `mem hook <event>`: reads the input, does what the event asks, prints
 /// what there is to print. Always gives the exit code of success: a hook
 /// that fails or is late is silent, and never stands in the model's way.
@@ -395,7 +445,7 @@ pub fn run(words: &[String]) -> i32 {
     let Ok(input) = serde_json::from_str::<Value>(&text) else {
         return 0;
     };
-    let Ok(home) = Home::from_env() else {
+    let Ok((home, old_store)) = home_of(event, &input) else {
         return 0;
     };
     let deadline = started + Duration::from_millis(home.config.hook_deadline);
@@ -405,6 +455,9 @@ pub fn run(words: &[String]) -> i32 {
     let (finished, finishing) = mpsc::channel::<()>();
     let budget = left();
     std::thread::spawn(move || {
+        if let Some(old_store) = &old_store {
+            leave(old_store, &input, budget);
+        }
         let done = handle(event, &input, &home, budget);
         if to_print.send(done.print.clone()).is_ok() && was_printed.recv().is_ok() {
             done.finish();

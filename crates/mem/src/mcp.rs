@@ -29,6 +29,8 @@ pub struct ToolServer {
     home: Option<Home>,
     client: Option<Client>,
     session: Option<String>,
+    /// Made for one home, and so never moved to another.
+    fixed: bool,
 }
 
 fn text_result(text: String, is_error: bool) -> Value {
@@ -42,6 +44,7 @@ impl ToolServer {
             home: Some(home),
             client: None,
             session: None,
+            fixed: true,
         }
     }
 
@@ -67,8 +70,55 @@ impl ToolServer {
             .ok_or_else(|| "the store process could not be reached".to_owned())
     }
 
+    /// Asks the store process which session and reply a call belongs to
+    /// (section 30.2).
+    fn claim(&mut self, op: &str, args: &Value) -> Result<Value, String> {
+        let client = self.client()?;
+        Ok(client
+            .control("claim", json!({ "op": op, "args": args }))
+            .unwrap_or(Value::Null))
+    }
+
+    /// Whether the project now uses another store than the one this tool
+    /// server holds; if so, it lets go of the old one. A tool server made
+    /// for one home never moves.
+    fn moved(&mut self) -> bool {
+        if self.fixed {
+            return false;
+        }
+        let Ok(now) = Home::from_env() else {
+            return false;
+        };
+        if self
+            .home
+            .as_ref()
+            .is_some_and(|held| held.folder == now.folder)
+        {
+            return false;
+        }
+        self.home = Some(now);
+        self.client = None;
+        self.session = None;
+        true
+    }
+
+    /// The store tool: which store the project uses, or a change of it.
+    fn store(&mut self, arguments: &Value) -> Value {
+        // The store this turn was opened in is held first, so that the rest
+        // of the turn stays in it; the hooks move at the next prompt, and
+        // this tool server follows them then.
+        let _ = self.client();
+        match crate::home::store_command(arguments["use"].as_str(), None) {
+            Ok(text) => text_result(text, false),
+            Err(message) => text_result(message, true),
+        }
+    }
+
     /// One tool call: the result as the protocol gives it to the model.
     pub fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        if tool == tools::STORE_TOOL {
+            return self.store(&arguments);
+        }
         let Some(op) = tools::operation_of(tool) else {
             return text_result(
                 format!("bad_argument: `{tool}` is not a tool of this server"),
@@ -80,15 +130,23 @@ impl ToolServer {
             Value::Null => json!({}),
             _ => return text_result("bad_argument: the arguments are not an object".into(), true),
         };
-        let kept = self.session.clone();
+        let mut claimed = match self.claim(op.as_str(), &args) {
+            Ok(claimed) => claimed,
+            Err(message) => return text_result(message, true),
+        };
+        // No hook announced this call in the store held: the session's
+        // hooks may have moved to another store at its last prompt.
+        if claimed["session"].is_null() && self.moved() {
+            claimed = match self.claim(op.as_str(), &args) {
+                Ok(claimed) => claimed,
+                Err(message) => return text_result(message, true),
+            };
+        }
+        let mut caller = Caller::session(self.session.clone());
         let client = match self.client() {
             Ok(client) => client,
             Err(message) => return text_result(message, true),
         };
-        let mut caller = Caller::session(kept);
-        let claimed = client
-            .control("claim", json!({ "op": op.as_str(), "args": args }))
-            .unwrap_or(Value::Null);
         if let Some(session) = claimed["session"].as_str() {
             caller.session = Some(session.to_owned());
             caller.step = claimed["step"].as_u64();

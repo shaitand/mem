@@ -55,7 +55,13 @@ impl Program {
         ));
         std::fs::create_dir_all(root.join("store")).expect("the store folder");
         std::fs::create_dir_all(root.join("work")).expect("the working folder");
-        // A machine busy with other tests must not make a hook late.
+        // A machine busy with other tests must not make a hook late, nor
+        // a store process that is slow to start count as one that never
+        // did: an unoptimised build takes seconds to read the built-in
+        // table, and several tests start one at once.
+        if config.get("serve_wait").is_none() {
+            config["serve_wait"] = json!(60_000);
+        }
         if config.get("hook_deadline").is_none() {
             config["hook_deadline"] = json!(20_000);
         }
@@ -857,6 +863,7 @@ fn r30_2_the_tool_server_lists_the_commands_and_takes_the_session_a_hook_announc
             "mem_rate",
             "mem_index",
             "mem_idle",
+            "mem_store",
         ]
     );
     let unknown = server.ask("resources/list", json!({}));
@@ -989,4 +996,259 @@ fn r30_5_before_an_action_the_hook_gives_the_memory_as_context_and_no_decision()
     let answered = program.run(None, &["respond", "e1", "followed"]).ok();
     assert!(answered.contains("<memory reply>"), "{answered}");
     program.run(Some("main"), &["close-turn"]).ok();
+}
+
+/// Projects side by side with the stores beside them: the program is run
+/// in a project's folder and finds that project's store itself, as it does
+/// when `MEM_HOME` names none.
+struct Projects {
+    top: PathBuf,
+}
+
+impl Projects {
+    fn new(name: &str, projects: &[&str]) -> Projects {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let top = std::env::temp_dir().join(format!(
+            "mem-projects-{}-{}-{name}-{nanos}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let made = Projects { top };
+        for project in projects {
+            std::fs::create_dir_all(made.folder(project).join(".git")).expect("a repository");
+            std::fs::create_dir_all(made.folder(project).join("src")).expect("a folder");
+            made.patient(&made.place(project).entry);
+        }
+        made.patient(&made.stores().join("common"));
+        made
+    }
+
+    /// A machine busy with other tests must not make a hook late.
+    fn patient(&self, store: &Path) {
+        std::fs::create_dir_all(store).expect("the store's folder");
+        std::fs::write(
+            store.join("config.json"),
+            json!({ "hook_deadline": 20_000, "serve_wait": 60_000 }).to_string(),
+        )
+        .expect("the configuration");
+    }
+
+    fn stores(&self) -> PathBuf {
+        self.top.join("stores")
+    }
+
+    fn folder(&self, project: &str) -> PathBuf {
+        self.top.join(project)
+    }
+
+    fn place(&self, project: &str) -> mem::home::Place {
+        mem::home::Place::at(&self.stores(), &self.folder(project).to_string_lossy())
+    }
+
+    fn run_in(&self, folder: &Path, session: Option<&str>, args: &[&str], input: &str) -> Ran {
+        let mut command = Command::new(MEM);
+        command
+            .args(args)
+            .current_dir(folder)
+            .env("MEM_STORES", self.stores())
+            .env("MEM_MODELS", MODELS)
+            .env_remove("MEM_HOME")
+            .env_remove("MEM_PROJECT")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("MEM_SESSION");
+        if let Some(session) = session {
+            command.env("MEM_SESSION", session);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the program starts");
+        child
+            .stdin
+            .take()
+            .expect("the input")
+            .write_all(input.as_bytes())
+            .expect("the input is written");
+        let output = child.wait_with_output().expect("the program ends");
+        Ran {
+            out: String::from_utf8_lossy(&output.stdout).into_owned(),
+            err: String::from_utf8_lossy(&output.stderr).into_owned(),
+            code: output.status.code().unwrap_or(-1),
+        }
+    }
+
+    fn run(&self, project: &str, session: Option<&str>, args: &[&str]) -> String {
+        self.run_in(&self.folder(project), session, args, "").ok()
+    }
+
+    /// A turn of a session in a project, and what the memory lists in it.
+    fn listed(&self, project: &str, session: &str) -> String {
+        self.run(
+            project,
+            Some(session),
+            &["open-turn", "--input-text", "what is known here"],
+        );
+        self.run(project, Some(session), &["list"])
+    }
+
+    fn write_fact(&self, project: &str, session: &str, gist: &str) {
+        self.run(
+            project,
+            Some(session),
+            &["write", "--kind", "fact", "--gist", gist],
+        );
+    }
+}
+
+impl Drop for Projects {
+    fn drop(&mut self) {
+        let mut stores = vec![self.stores().join("common")];
+        if let Ok(entries) = std::fs::read_dir(self.stores().join("projects")) {
+            stores.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        for store in &stores {
+            let _ = Command::new(MEM)
+                .args(["serve", "--stop"])
+                .env("MEM_HOME", store)
+                .output();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while stores.iter().any(|store| mem::pipe::connect(store).is_ok()) && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&self.top).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn r30_4_each_project_has_a_store_of_its_own_until_it_is_told_to_use_the_common_one() {
+    let projects = Projects::new("apart", &["a", "b"]);
+    const IN_A: &str = "Money is kept in whole cents in the ledger";
+    const SHARED: &str = "Release notes are written before the tag";
+
+    // What is written in A is not known in B, from the top of B or below it.
+    projects.listed("a", "a1");
+    projects.write_fact("a", "a1", IN_A);
+    assert!(projects.listed("a", "a1").contains(IN_A));
+    assert!(!projects.listed("b", "b1").contains(IN_A));
+    let below = projects
+        .run_in(&projects.folder("a").join("src"), Some("a1"), &["list"], "")
+        .ok();
+    assert!(below.contains(IN_A), "{below}");
+    assert!(
+        projects
+            .run("a", None, &["store"])
+            .contains("its own store")
+    );
+    assert!(projects.stores().join("projects").is_dir());
+    assert!(!projects.stores().join("common").join("shard-0.db").exists());
+
+    // Told to, both use the common store: what one writes the other knows,
+    // and what A kept for itself stays out of it.
+    for project in ["a", "b"] {
+        let said = projects.run(project, None, &["store", "common"]);
+        assert!(said.contains("the common store"), "{said}");
+    }
+    projects.listed("a", "a2");
+    projects.write_fact("a", "a2", SHARED);
+    let in_b = projects.listed("b", "b2");
+    assert!(in_b.contains(SHARED), "{in_b}");
+    assert!(!in_b.contains(IN_A), "{in_b}");
+
+    // Told to go back, A has what it had and not what is common.
+    projects.run("a", None, &["store", "project"]);
+    let back = projects.listed("a", "a3");
+    assert!(back.contains(IN_A), "{back}");
+    assert!(!back.contains(SHARED), "{back}");
+    // B was not moved by that.
+    assert!(projects.listed("b", "b3").contains(SHARED));
+
+    let refused = projects.run_in(&projects.folder("a"), None, &["store", "elsewhere"], "");
+    assert_eq!(refused.code, 2, "{}", refused.err);
+}
+
+#[test]
+fn r30_4_a_turn_ends_in_the_store_it_began_in_and_the_next_prompt_moves() {
+    let projects = Projects::new("moving", &["a"]);
+    let own = projects.place("a").store();
+    let common = projects.stores().join("common");
+    let input = |event: &str, more: Value| {
+        let mut input = json!({
+            "session_id": "h1",
+            "cwd": projects.folder("a").join("src").to_string_lossy(),
+            "hook_event_name": event,
+        });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            input[key] = value.clone();
+        }
+        input.to_string()
+    };
+    let hook = |event: &str, name: &str, more: Value| {
+        projects
+            .run_in(&projects.top, None, &["hook", event], &input(name, more))
+            .ok()
+    };
+    let turns = |store: &Path| -> Value {
+        let out = Command::new(MEM)
+            .arg("stats")
+            .env("MEM_HOME", store)
+            .env("MEM_MODELS", MODELS)
+            .output()
+            .expect("the program runs");
+        serde_json::from_slice(&out.stdout).expect("the statistics are JSON")
+    };
+
+    // The prompt opens the turn in the project's own store, found from a
+    // folder below the project's.
+    hook(
+        "prompt",
+        "UserPromptSubmit",
+        json!({ "prompt": "tidy the ledger" }),
+    );
+    assert_eq!(
+        mem::home::bound(&projects.stores(), "h1"),
+        Some(own.clone())
+    );
+    let before = turns(&own);
+
+    // The project is told to use the common store while the turn is open:
+    // the turn still ends where it began.
+    projects.run("a", None, &["store", "common"]);
+    hook("stop", "Stop", json!({}));
+    assert_eq!(
+        mem::home::bound(&projects.stores(), "h1"),
+        Some(own.clone())
+    );
+    let after = turns(&own);
+    assert_ne!(
+        before, after,
+        "the turn was closed in the store it began in"
+    );
+    assert!(!common.join("shard-0.db").exists());
+
+    // The next prompt is in the common store, and the session's end
+    // forgets where it was.
+    hook(
+        "prompt",
+        "UserPromptSubmit",
+        json!({ "prompt": "now the release notes" }),
+    );
+    assert_eq!(
+        mem::home::bound(&projects.stores(), "h1"),
+        Some(common.clone())
+    );
+    assert!(common.join("shard-0.db").exists());
+    hook("stop", "Stop", json!({}));
+    hook("session-end", "SessionEnd", json!({}));
+    assert_eq!(mem::home::bound(&projects.stores(), "h1"), None);
 }

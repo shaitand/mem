@@ -28,6 +28,8 @@ serde_json = { workspace = true }
 # The local pipe: a named pipe on Windows, a socket file elsewhere.
 interprocess = "2"
 regex = "1"
+# The name of a project's folder among the stores.
+sha2 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The text form of the pipe's security descriptor.
