@@ -1,0 +1,7 @@
+[package]
+name = "lab-world"
+version = "0.1.0"
+edition = "2021"
+description = "The scripted worlds behind `./lab world` (live-test.md section 11): std only, deterministic"
+
+[dependencies]

@@ -1,0 +1,35 @@
+[package]
+name = "mem-meaning"
+description = "The meaning part of the memory system: the replaceable meaning component in its three forms, the calibration, the text rules of the exact-word index, and the splitting of a document into reference chunks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+mem-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The built-in table is a model2vec static model. `local-only` leaves out
+# every download path: the table is read from a folder and nowhere else.
+model2vec-rs = { version = "0.6.1", default-features = false, features = ["local-only"] }
+# Not used by name: model2vec-rs needs one of the regular-expression back
+# ends of its tokeniser chosen, and this is the one written in Rust.
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+# The client of a configured server. No address is built in.
+ureq = { version = "3.6", default-features = false, features = ["json"] }
+# Which characters are combining marks (section 4: a cut never splits a
+# combining sequence).
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+proptest = "1"
+
+[package.metadata.cargo-machete]
+# See the comment at the dependency.
+ignored = ["tokenizers"]
+
+[lints]
+workspace = true

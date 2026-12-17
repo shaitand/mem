@@ -1,0 +1,16 @@
+# Build output
+target/
+*.orig
+
+# The assembled package: the program and a copy of models/ are put here at
+# install time (see README.md).
+plugin/bin/
+plugin/models/
+
+# Records of live sessions on one machine: a store, its exports, a transcript.
+livetest/store/
+livetest/export*.jsonl
+legacy/lab/tests/data/agent-real.jsonl
+
+# Per-machine settings
+.claude/

@@ -1,0 +1,27 @@
+[package]
+name = "mem-core"
+description = "The engine of the memory system: nodes, relationship vectors, calling, rings and order, turn and round close, the fade tool, pruning, traces, the idle pass, and every operation applied as one transaction over the storage interface. Pure arithmetic over what it is given; it opens no file and no connection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+mem-types = { workspace = true }
+# Which characters are combining marks (section 4: a cut never splits a
+# combining sequence).
+unicode-normalization = "0.1"
+# The checks of section 12: linear-time regexes, with no look-around and no
+# back-references.
+regex = "1"
+# Requests and replies are JSON (section 30.1).
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+mem-store-mem = { workspace = true }
+
+[lints]
+workspace = true

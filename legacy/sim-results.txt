@@ -1,0 +1,114 @@
+WIRING CHECK OF THE ENGINE. This is not a result about behaviour: no model took part, and every share of attention, response and rating below was drawn at random.
+
+Attention-drain memory, rules v4 (measured attention, live-test.md section 9): the engine's own invariants
+==================================================================================================================
+What this run shows: that the engine, as built, never does the five things section 12 (part 1) says
+must never happen, at the values of section 14 and when every parameter is drawn at random. Whether
+the memory changes what a model does is the question of the live test, and nothing here bears on it.
+Nothing below is a duration or a magnitude. The counts under each check are numbers of events that
+were checked, summed over the seeds or draws that held; they show only that a check was not empty.
+
+Parameters: the values of section 14 with ten rounds to a period, the same with one round to a period
+(as the live test runs), and joint random draws in which every parameter the engine still has is
+multiplied by its own factor between 0.25 and 4 (uniform in the logarithm). Draws are redrawn until
+F_WORK < F_GIST < F_STUB < 1, H_MIN < H < H_MAX and SAL_DOWN < SAL_UP < 1. Every second draw has one
+round to a period. There are no gain constants or caps left to draw.
+Inputs: shares between 0 and 0.6 of a round's thinking, any response or none, any outcome of a
+check, ratings of -1, 0, +1 or missing, all at random. Starting weights are random.
+
+N1. Must never happen: showing, time or rarity alone changes a weight.
+    section 14 values, ten rounds to a period: HELD in 20 of 20 seeds
+    section 14 values, one round to a period: HELD in 20 of 20 seeds
+    random parameter draws: HELD in 200 of 200 draws
+      first failure: none
+    showings with nothing else: 891 and 2814 at the section 14 values, 17261 in the draws
+    showings on an element's own cue that were ignored and moved it toward pruning: 686 and 2104 at the section 14 values, 13036 in the draws
+    quiet periods: 1200 and 1200 at the section 14 values, 12000 in the draws
+    rare elements compared: 80 and 80 at the section 14 values, 800 in the draws
+    idle nudges owed for an earlier cooling off, seen in the quiet periods: 101 and 50 at the section 14 values, 740 in the draws
+    Read as: being shown never strengthens (strength and ties do not move, prune_weight does not
+    fall), and being shown changes nothing at the moment of showing. An element shown on its own cue
+    and given no attention does move toward pruning: that is the rule, and it is the lack of attention
+    that moves it, not the showing. An element with no showing on its own cue does not move. Over
+    periods with no occasion nothing moves, whatever the ratings, except the one idle nudge owed for
+    a cooling off that had already happened. An element whose cue never fired is exactly where it began.
+
+N2. Must never happen: an item that is never shown, or whose cue never fires again, moves toward pruning,
+    other than by the one idle nudge owed for a cooling off that had already happened, or by mem_fade.
+    section 14 values, ten rounds to a period: HELD in 20 of 20 seeds
+    section 14 values, one round to a period: HELD in 20 of 20 seeds
+    random parameter draws: HELD in 200 of 200 draws
+      first failure: none
+    elements whose cue stopped, followed afterwards: 106 and 91 at the section 14 values, 1028 in the draws
+    never-shown elements compared: 80 and 80 at the section 14 values, 800 in the draws
+    owed idle nudges given after the cue stopped (never more than one per element): 3 and 0 at the section 14 values, 31 in the draws
+      of those, the element lost form or was pruned at that nudge: 0 and 0 at the section 14 values, 4 in the draws
+    mem_fade calls after the cue stopped that raised prune_weight: 123 and 170 at the section 14 values, 1509 in the draws
+      of those, the element lost form or was pruned at the next idle pass: 0 and 0 at the section 14 values, 13 in the draws
+    Read as: the statement is checked as worded, with its two exceptions. After its cue's last firing
+    (and after the thresholds had been applied once to what happened while it fired) an element's
+    prune_weight rose only at an owed nudge or at a mem_fade call, and it lost form or was pruned only
+    at the idle pass that followed one of those two. For an element never shown the check is strict:
+    nothing about it moved toward pruning at all.
+
+N3. Must never happen: after a mem_fade call, prune_weight is above its highest value since the previous
+    call on the item (or since it was written), or strength or a tie used is below its value at that point.
+    section 14 values, ten rounds to a period: HELD in 20 of 20 seeds
+    section 14 values, one round to a period: HELD in 20 of 20 seeds
+    random parameter draws: HELD in 200 of 200 draws
+      first failure: none
+    fade calls checked: 725 and 736 at the section 14 values, 7439 in the draws
+    The statement is checked as worded at every call, with one reading: for a tie, 'that point' is
+    the previous call that used that tie. Against the previous call in any context it does not hold,
+    and is not meant to: a call in one context leaves the gains of another to a later call there.
+    It is also checked against the window: where
+    the element stood when its moving averages were last all empty, plus what being passed over and
+    the idle nudge added since. For a window of at most X movements the undo is
+    also checked to be exact (every case below but the long window and the random mix); past X there
+    is no exact figure, only the bound, so a tool that took back too little there would not show here.
+    by case, runs in which it held (the two section 14 sets, then the draws):
+      after the period closes, a window of at most X periods (everything back exactly): 20 of 20, 20 of 20, 200 of 200
+      before the period closes (prune_weight back at its value at the start of the period): 20 of 20, 20 of 20, 200 of 200
+      twice in a row (the second call changes nothing): 20 of 20, 20 of 20, 200 of 200
+      no recent attention (nothing changes): 20 of 20, 20 of 20, 200 of 200
+      a fall, a later drift toward pruning, then the call (back to the value before the fall, not that plus the drift): 20 of 20, 20 of 20, 200 of 200
+      after an idle review, and after an idle nudge: 20 of 20, 20 of 20, 200 of 200
+      a second cue outside the context (untouched at the call and at the next close): 20 of 20, 20 of 20, 200 of 200
+      more than X periods of attention (the bound only): 20 of 20, 20 of 20, 200 of 200
+      attention after a call, then a second call (back where the first call left it): 20 of 20, 20 of 20, 200 of 200
+      random mix of all of these: 20 of 20, 20 of 20, 200 of 200
+
+N4. Must never happen: the fade tool changes any item other than the one named, or a tie outside the
+    current context, now or at the next close.
+    section 14 values, ten rounds to a period: HELD in 20 of 20 seeds
+    section 14 values, one round to a period: HELD in 20 of 20 seeds
+    random parameter draws: HELD in 200 of 200 draws
+      first failure: none
+    fade calls checked: 725 and 736 at the section 14 values, 7439 in the draws
+    At every call the whole store is compared before and after: nothing but the named element may
+    differ, and of its ties only those to cues of the current context. In the second-cue case the same
+    store is also run on without the call, and the tie outside the context must come out the same at
+    the next close in both.
+    by case, runs in which it held (the two section 14 sets, then the draws):
+      after the period closes, a window of at most X periods (everything back exactly): 20 of 20, 20 of 20, 200 of 200
+      before the period closes (prune_weight back at its value at the start of the period): 20 of 20, 20 of 20, 200 of 200
+      twice in a row (the second call changes nothing): 20 of 20, 20 of 20, 200 of 200
+      no recent attention (nothing changes): 20 of 20, 20 of 20, 200 of 200
+      a fall, a later drift toward pruning, then the call (back to the value before the fall, not that plus the drift): 20 of 20, 20 of 20, 200 of 200
+      after an idle review, and after an idle nudge: 20 of 20, 20 of 20, 200 of 200
+      a second cue outside the context (untouched at the call and at the next close): 20 of 20, 20 of 20, 200 of 200
+      more than X periods of attention (the bound only): 20 of 20, 20 of 20, 200 of 200
+      attention after a call, then a second call (back where the first call left it): 20 of 20, 20 of 20, 200 of 200
+      random mix of all of these: 20 of 20, 20 of 20, 200 of 200
+
+N5. Must never happen: a change in H or in neighbours alone deletes anything.
+    section 14 values, ten rounds to a period: HELD in 20 of 20 seeds
+    section 14 values, one round to a period: HELD in 20 of 20 seeds
+    random parameter draws: HELD in 200 of 200 draws
+      first failure: none
+    elements cut or pruned by their own weight at the start: 335 and 335 at the section 14 values, 3769 in the draws
+    element-steps at which a threshold had moved below an untouched element's weight: 1101 and 1101 at the section 14 values, 14920 in the draws
+    control: elements cut once their own weight rose: 10 and 10 at the section 14 values, 325 in the draws
+
+Summary: all five held in every seed and every draw. This says the engine is wired as the rules
+state. It says nothing about whether the predicted behaviour appears: that is for the live test.

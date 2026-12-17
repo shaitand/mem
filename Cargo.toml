@@ -1,0 +1,48 @@
+# Memory and reminder system for language models. The single authority is SPEC.md.
+#
+# The crates under crates/ are the product. legacy/ holds the earlier workspace,
+# written against an older rule set; it is kept as material and is not built here.
+# store-stress/ holds the measurements behind SPEC.md section 22.2 and is not
+# built here either.
+
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+exclude = ["legacy", "store-stress"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+authors = ["Michael Fread"]
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+mem-types = { path = "crates/mem-types" }
+mem-store-mem = { path = "crates/mem-store-mem" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# Every crate takes these with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+debug = false
+
+[profile.dev]
+debug = "line-tables-only"

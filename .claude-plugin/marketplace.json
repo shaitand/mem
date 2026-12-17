@@ -1,0 +1,11 @@
+{
+  "name": "mem-local",
+  "owner": { "name": "Michael Fread" },
+  "plugins": [
+    {
+      "name": "mem",
+      "source": "./plugin",
+      "description": "A memory that calls its own contents to mind: facts, commitments, procedures and cautions, offered when the work calls for them and weighed by the attention they are given."
+    }
+  ]
+}

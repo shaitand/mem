@@ -1,0 +1,31 @@
+[package]
+name = "mem-store-sql"
+description = "The storage interface of the memory system on disk (SPEC.md section 22): one file, real transactions, writers taken in the order they arrive, ids that survive a killed process, engine marker, migration, integrity check and backup. SQLite is the engine; a second engine sits behind the same driver boundary and a cargo feature."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = ["sqlite"]
+# The engine of the release (section 22.2): SQLite compiled into the program.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+mem-types = { workspace = true }
+serde = { workspace = true }
+# float_roundtrip: a double written into a stored row must read back bit for
+# bit (section 4, "Numbers"); without it serde_json may read the last digit
+# one unit off.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+mem-store-mem = { workspace = true }
+# The tests look into the file, and damage it, behind the store's back.
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "mem"
+description = "The memory program: the store process, the command line, the tool server and the hook commands (SPEC.md sections 22.3 and 30)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "mem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mem"
+path = "src/main.rs"
+
+[dependencies]
+mem-types = { workspace = true }
+mem-core = { path = "../mem-core" }
+mem-meaning = { path = "../mem-meaning" }
+mem-attention = { path = "../mem-attention" }
+mem-store-sql = { path = "../mem-store-sql" }
+mem-sys = { path = "../mem-sys" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The local pipe: a named pipe on Windows, a socket file elsewhere.
+interprocess = "2"
+regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+# The text form of the pipe's security descriptor.
+widestring = "1"
+
+[lints]
+workspace = true

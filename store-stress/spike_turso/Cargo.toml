@@ -1,0 +1,11 @@
+[package]
+name = "spike_turso"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+turso = { version = "=0.8.4", default-features = false, features = ["mimalloc"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[profile.release]
+debug = false

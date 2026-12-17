@@ -1,0 +1,15 @@
+[package]
+name = "mem-store-mem"
+description = "The storage interface of the memory system held in memory, with real transactions: a consistent picture, writes invisible until commit, and a conflict when two transactions wrote the same row. For tests of the engine and as the reference for backends on disk."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+mem-types = { workspace = true }
+
+[lints]
+workspace = true

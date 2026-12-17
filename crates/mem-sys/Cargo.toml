@@ -1,0 +1,22 @@
+[package]
+name = "mem-sys"
+description = "The one call into the operating system that the memory program needs and the standard library does not offer. The only crate of the workspace with unsafe code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# The workspace forbids unsafe code. This crate is the exception, and holds
+# nothing else: every other lint is as in the workspace.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"

@@ -1,0 +1,17 @@
+[package]
+name = "mem-types"
+description = "What two or more parts of the memory system share: ids, stored rows, chosen values, error codes, the attention report, the meaning-component trait and the storage interface. No rule of behaviour lives here."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "lab"
+version = "0.1.0"
+edition = "2021"
+description = "The lab command of live-test.md section 10: chains, the model's commands, the measurement from transcripts, and the report"
+
+[lib]
+name = "labkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lab"
+path = "src/main.rs"
+
+[dependencies]
+drain-core = { path = "../core" }
+lab-world = { path = "../world" }

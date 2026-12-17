@@ -1,0 +1,7 @@
+[package]
+name = "drain-core"
+version = "0.1.0"
+edition = "2021"
+description = "Rules engine of the attention-drain memory system with measured attention (live-test.md section 9): the arithmetic, and plain-text save and load of the store"
+
+[dependencies]

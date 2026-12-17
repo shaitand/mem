@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Michael Fread
+
+//! The tool server (SPEC.md sections 30.2 and 30.3): `mem mcp`, one for
+//! each session, started by the harness. It speaks the Model Context
+//! Protocol over its standard input and output, one JSON-RPC message on a
+//! line, and passes each tool call to the store process.
+//!
+//! The harness does not tell a tool server which session it belongs to.
+//! The hook that runs before each tool call does know, and announces the
+//! call to the store process; the tool server claims the announcement of
+//! the same tool with the same arguments, takes the session from it, and
+//! keeps it.
+
+use crate::client::{Caller, Client};
+use crate::home::Home;
+use crate::tools;
+
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::time::Duration;
+
+/// The protocol version answered when the client names none.
+const MCP_VERSION: &str = "2025-06-18";
+
+/// The tool server's hold on the store process and on its session.
+#[derive(Default)]
+pub struct ToolServer {
+    home: Option<Home>,
+    client: Option<Client>,
+    session: Option<String>,
+}
+
+fn text_result(text: String, is_error: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+impl ToolServer {
+    /// A tool server for the store of a home.
+    pub fn new(home: Home) -> Self {
+        ToolServer {
+            home: Some(home),
+            client: None,
+            session: None,
+        }
+    }
+
+    /// The session this tool server has taken, if it has one yet.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    fn client(&mut self) -> Result<&mut Client, String> {
+        if self.client.is_none() {
+            let home = match &self.home {
+                Some(home) => home.clone(),
+                None => Home::from_env()?,
+            };
+            let wait = Duration::from_millis(home.config.serve_wait);
+            let client = Client::connect(&home, wait, None)
+                .map_err(|error| format!("the store process could not be reached: {error}"))?;
+            self.home = Some(home);
+            self.client = Some(client);
+        }
+        self.client
+            .as_mut()
+            .ok_or_else(|| "the store process could not be reached".to_owned())
+    }
+
+    /// One tool call: the result as the protocol gives it to the model.
+    pub fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let Some(op) = tools::operation_of(tool) else {
+            return text_result(
+                format!("bad_argument: `{tool}` is not a tool of this server"),
+                true,
+            );
+        };
+        let mut args = match arguments {
+            Value::Object(_) => arguments,
+            Value::Null => json!({}),
+            _ => return text_result("bad_argument: the arguments are not an object".into(), true),
+        };
+        let kept = self.session.clone();
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(message) => return text_result(message, true),
+        };
+        let mut caller = Caller::session(kept);
+        let claimed = client
+            .control("claim", json!({ "op": op.as_str(), "args": args }))
+            .unwrap_or(Value::Null);
+        if let Some(session) = claimed["session"].as_str() {
+            caller.session = Some(session.to_owned());
+            caller.step = claimed["step"].as_u64();
+            caller.call_id = claimed["call_id"].as_str().map(str::to_owned);
+        }
+        if args.get("working_folder").is_none()
+            && let Ok(folder) = std::env::current_dir()
+        {
+            args["working_folder"] = json!(folder.to_string_lossy());
+        }
+        let outcome = client.ask(&caller, op.as_str(), args);
+        if caller.session.is_some() {
+            self.session = caller.session;
+        }
+        match outcome {
+            Ok(Ok(result)) => text_result(tools::render(&result), false),
+            Ok(Err(refusal)) => text_result(
+                format!("{}: {}", refusal.code.as_str(), refusal.message),
+                true,
+            ),
+            Err(error) => {
+                self.client = None;
+                text_result(
+                    format!("the store process could not be reached: {error}"),
+                    true,
+                )
+            }
+        }
+    }
+
+    /// Answers one message of the protocol. `None` for a notification,
+    /// which has no answer.
+    pub fn message(&mut self, message: &Value) -> Option<Value> {
+        let id = message.get("id").cloned();
+        let method = message["method"].as_str().unwrap_or_default();
+        let result = match method {
+            "initialize" => {
+                // The store process is started now, so that the first hook
+                // of the session finds it ready.
+                let _ = self.client();
+                Ok(json!({
+                    "protocolVersion": message["params"]["protocolVersion"]
+                        .as_str()
+                        .unwrap_or(MCP_VERSION),
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "mem", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": tools::INSTRUCTIONS,
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools::listed() })),
+            "tools/call" => {
+                let params = &message["params"];
+                match params["name"].as_str() {
+                    Some(tool) => Ok(self.call(tool, params["arguments"].clone())),
+                    None => Err((-32602, "`name` is missing".to_owned())),
+                }
+            }
+            _ => Err((-32601, format!("`{method}` is not a method of this server"))),
+        };
+        // A message with no id is a notification: whatever it was, it is
+        // not answered.
+        let id = id?;
+        Some(match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message },
+            }),
+        })
+    }
+
+    /// Serves the lines of `input` until it ends, answering on `output`.
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let answer = match serde_json::from_str::<Value>(&line) {
+                Ok(message) => self.message(&message),
+                Err(error) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("the line is not JSON: {error}") },
+                })),
+            };
+            if let Some(answer) = answer {
+                writeln!(output, "{answer}")?;
+                output.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `mem mcp`: serves the standard input and output until the harness
+/// closes them. Gives the exit code.
+pub fn run() -> i32 {
+    let mut server = ToolServer::default();
+    let input = std::io::stdin().lock();
+    let output = std::io::stdout().lock();
+    match server.serve(input, output) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

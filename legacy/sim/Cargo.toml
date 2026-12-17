@@ -1,0 +1,8 @@
+[package]
+name = "drain-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Wiring check of the rules engine: the five invariants of section 12, part 1, with no model in the loop"
+
+[dependencies]
+drain-core = { path = "../core" }
