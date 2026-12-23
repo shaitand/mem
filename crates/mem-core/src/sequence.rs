@@ -28,8 +28,9 @@ use crate::turn_close::{CloseInput, CloseOutcome, close_turn};
 use crate::versions::{WriteInput, WriteOutcome, apply_write, prepare_write};
 use mem_types::{
     ActionArg, ActionRecord, AttentionReport, CommandId, CommandRecord, ElementId, ElementState,
-    ErrorCode, IdKind, MemError, MemResult, NodeId, OccasionId, PassId, PointId, PointKind, Rating,
-    RequestId, RoundId, RoundRow, SessionId, SessionRow, Store, TurnNo, TurnRow, Txn, WallMs,
+    ErrorCode, IdKind, IdRef, MemError, MemResult, NodeId, OccasionId, PassId, PointId, PointKind,
+    Rating, RequestId, RoundId, RoundRow, SessionId, SessionRow, Store, TurnNo, TurnRow, Txn,
+    WallMs,
 };
 use std::collections::BTreeMap;
 
@@ -125,6 +126,10 @@ pub struct Engine<'a> {
     pub store: &'a dyn Store,
     /// The chosen values, the meaning component and the word rules.
     pub env: Env<'a>,
+}
+
+fn no_element() -> MemError {
+    MemError::refused(ErrorCode::BadArgument, "no element was named")
 }
 
 fn no_session() -> MemError {
@@ -537,15 +542,49 @@ impl<'a> Engine<'a> {
         input: &ResponseInput,
         call: &CallRef,
     ) -> MemResult<(OccasionId, PointShown)> {
-        let (occasion, turn, node) = self.run(|txn, ids| {
+        let (occasions, point) = self.respond_each(session, &[id], input, call)?;
+        let occasion = occasions.first().copied().ok_or_else(no_element)?;
+        Ok((occasion, point))
+    }
+
+    /// One response given to several elements in one command (section 12,
+    /// "Several at once"): the effect on each, in the order named, all of
+    /// them or none, then one response point. An element named twice is
+    /// answered once. A refusal says which element it was about.
+    pub fn respond_each(
+        &self,
+        session: &SessionId,
+        elements: &[ElementId],
+        input: &ResponseInput,
+        call: &CallRef,
+    ) -> MemResult<(Vec<OccasionId>, PointShown)> {
+        let several = elements.len() > 1;
+        let about = |id: ElementId, error: MemError| match error {
+            MemError::Refused { code, message } if several => {
+                MemError::refused(code, format!("{}: {message}", IdRef::Element(id)))
+            }
+            other => other,
+        };
+        let (occasions, turn, last) = self.run(|txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
             let row = txn.session(session)?.ok_or_else(no_session)?;
-            let (node, _) = rows::resolve_element(txn, id)?;
             let mut given = input.clone();
             given.step = given
                 .step
                 .or_else(|| step_of_reply(turn.first_reply, call.reply));
-            let occasion = apply_response(txn, &self.env, ids, &turn, &row, node.node, &given)?;
+            let mut nodes: Vec<NodeId> = Vec::new();
+            let mut occasions = Vec::new();
+            for id in elements {
+                let (node, _) = rows::resolve_element(txn, *id).map_err(|e| about(*id, e))?;
+                if nodes.contains(&node.node) {
+                    continue;
+                }
+                let occasion = apply_response(txn, &self.env, ids, &turn, &row, node.node, &given)
+                    .map_err(|e| about(*id, e))?;
+                occasions.push(occasion);
+                nodes.push(node.node);
+            }
+            let last = nodes.last().copied().ok_or_else(no_element)?;
             let seq = rows::store_wide(txn, self.env.config)?.seq;
             log_command(
                 txn,
@@ -556,15 +595,15 @@ impl<'a> Engine<'a> {
                 call,
                 "respond",
                 false,
-                vec![node.node],
+                nodes,
                 seq,
             )?;
             attribute_turn(txn, &self.env, ids, &mut turn)?;
             txn.put_turn(&turn)?;
-            Ok((occasion, turn.number, node.node))
+            Ok((occasions, turn.number, last))
         })?;
-        let point = self.point(turn, PointKind::Response, None, Some(node), call.reply)?;
-        Ok((occasion, point))
+        let point = self.point(turn, PointKind::Response, None, Some(last), call.reply)?;
+        Ok((occasions, point))
     }
 
     /// `mem look` on an element: exposure, and a `fetched` occasion where

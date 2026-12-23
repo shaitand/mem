@@ -135,13 +135,13 @@ fn r30_3_a_round_runs_through_requests_and_what_was_attended_comes_first_next_ti
             "total": 50,
         }),
     );
-    let declined = client.ok(
+    let answered = client.ok(
         Some(1),
         "respond",
-        json!({ "id": first, "response": "declined", "note": "the second way fits" }),
+        json!({ "id": first, "response": "adapted", "note": "the second way fits" }),
     );
-    assert!(frames(&declined)[0].starts_with("<memory reply>"));
-    client.ok(None, "shown", json!({ "point": declined["point"] }));
+    assert!(frames(&answered)[0].starts_with("<memory reply>"));
+    client.ok(None, "shown", json!({ "point": answered["point"] }));
     // The model then thinks about the second way, which is still before
     // it, and follows it.
     client.ok(
@@ -412,4 +412,176 @@ fn r12_a_check_is_written_in_the_forms_the_model_is_told() {
         }
         Outcome::Done(result) => panic!("the write was applied: {result}"),
     }
+}
+
+#[test]
+fn r12_what_is_answered_not_applicable_rests_while_the_same_work_goes_on() {
+    let world = world();
+    let client = Client::new(&world);
+    let written = |kind: &str, gist: &str| {
+        let result = client.ok(
+            None,
+            "write",
+            json!({
+                "kind": kind,
+                "gist": gist,
+                "triggers": [{ "type": "keyword", "pattern": "publish" }],
+            }),
+        );
+        result["id"].as_str().unwrap().to_owned()
+    };
+    let ids = [
+        (
+            written("procedure", "batches go up through the queue"),
+            "not_applicable",
+        ),
+        (
+            written("caution", "the queue is closed on Fridays"),
+            "declined",
+        ),
+        (
+            written("fact", "batch numbers restart each year"),
+            "not_applicable",
+        ),
+        (
+            written("procedure", "a batch is counted before it goes up"),
+            "followed",
+        ),
+    ];
+    client.ok(None, "close-turn", json!({}));
+    world.age();
+
+    // What the prompt point of a turn on `input` offers.
+    let offered = |input: &str| {
+        client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": input, "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+        frames(&point).join("\n")
+    };
+
+    // All four are called by the word and offered; each is answered.
+    let first = offered(INPUT);
+    for (id, response) in &ids {
+        assert!(first.contains(id.as_str()), "{id}: {first}");
+        let answered = client.ok(
+            Some(1),
+            "respond",
+            json!({ "id": id, "response": response }),
+        );
+        client.ok(None, "shown", json!({ "point": answered["point"] }));
+    }
+    client.ok(None, "close-turn", json!({}));
+
+    // The same work, next turn: what was set aside stays away. What was
+    // followed was released for its turn only and is offered again.
+    let second = offered(INPUT);
+    for (id, response) in &ids {
+        assert_eq!(
+            second.contains(id.as_str()),
+            *response == "followed",
+            "{id} {response}: {second}"
+        );
+    }
+    client.ok(None, "close-turn", json!({}));
+
+    // A turn of other work, in which nothing calls them, ends the rests.
+    let other = offered("the weather report for tomorrow");
+    for (id, _) in &ids {
+        assert!(!other.contains(id.as_str()), "{id}: {other}");
+    }
+    client.ok(None, "close-turn", json!({}));
+
+    // The work comes back, and so do they.
+    let back = offered(INPUT);
+    for (id, response) in &ids {
+        assert!(back.contains(id.as_str()), "{id} {response}: {back}");
+    }
+}
+
+#[test]
+fn r12_one_answer_may_name_several_elements_and_is_given_to_all_or_none() {
+    let world = world();
+    let client = Client::new(&world);
+    let ids: Vec<String> = ["one", "two", "three"]
+        .iter()
+        .map(|gist| {
+            let result = client.ok(
+                None,
+                "write",
+                json!({
+                    "kind": "fact",
+                    "gist": format!("batch fact {gist}"),
+                    "triggers": [{ "type": "keyword", "pattern": "publish" }],
+                }),
+            );
+            result["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    client.ok(None, "close-turn", json!({}));
+    world.age();
+
+    let offered = || {
+        client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": INPUT, "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+        frames(&point).join("\n")
+    };
+    let first = offered();
+    assert!(ids.iter().all(|id| first.contains(id.as_str())), "{first}");
+
+    // One of the ids is of no element: the refusal names it, and the two
+    // that were good are not answered either.
+    let request = client.request(
+        Some("s1"),
+        Some(1),
+        "respond",
+        json!({ "ids": [ids[0], "e999", ids[1]], "response": "not_applicable" }),
+    );
+    match client.send(&request).expect("an operation").outcome {
+        Outcome::Failed(error) => {
+            assert_eq!(error.code, ErrorCode::UnknownId);
+            assert!(error.message.contains("e999"), "{}", error.message);
+        }
+        Outcome::Done(result) => panic!("the answer was applied: {result}"),
+    }
+
+    // The list, and the same with commas in `id`; one named twice counts once.
+    let answered = client.ok(
+        Some(1),
+        "respond",
+        json!({ "ids": [ids[0], ids[1], ids[0]], "response": "not_applicable", "note": "another job" }),
+    );
+    let reply = frames(&answered).join("\n");
+    assert!(
+        reply.contains(&format!("recorded for {}, {}\n", ids[0], ids[1])),
+        "{reply}"
+    );
+    client.ok(None, "shown", json!({ "point": answered["point"] }));
+    client.ok(None, "close-turn", json!({}));
+
+    // Only the one left unanswered comes back with the same work.
+    let second = offered();
+    assert!(
+        !second.contains(ids[0].as_str()) && !second.contains(ids[1].as_str()),
+        "{second}"
+    );
+    assert!(second.contains(ids[2].as_str()), "{second}");
+    let answered = client.ok(
+        Some(1),
+        "respond",
+        json!({ "id": format!("{}, {}", ids[2], ids[2]), "response": "note" }),
+    );
+    assert!(
+        frames(&answered)
+            .join("\n")
+            .contains(&format!("recorded for {}\n", ids[2]))
+    );
 }

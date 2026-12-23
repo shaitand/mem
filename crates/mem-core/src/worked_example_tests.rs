@@ -495,7 +495,7 @@ fn r29_the_worked_example_follows_from_the_rules() {
     assert_eq!(turn, TurnNo(22));
     assert_eq!(offered, vec![p2, p1], "P2 is insistent, so P2 first");
     assert_eq!(pending, 1, "F1 waits in ring 1");
-    assert!(frames[0].contains("1 more called"));
+    assert!(frames[0].contains("1 more wait their turn"));
     // Step 1.
     engine.report(&session, &report(&session, &[200])).unwrap();
     let (_, point) = engine
@@ -727,7 +727,7 @@ fn r29_the_worked_example_follows_from_the_rules() {
         "P2 is offered, alone: attention earned outranks wording"
     );
     assert_eq!(pending, 2, "F1, then P1");
-    assert!(frames[0].contains("2 more called"));
+    assert!(frames[0].contains("2 more wait their turn"));
     engine.report(&session, &report(&session, &[720])).unwrap();
     let (_, point) = engine
         .respond(

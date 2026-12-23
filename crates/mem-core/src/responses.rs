@@ -41,11 +41,9 @@ pub fn applies_to(response: Response, kind: ElementKind) -> bool {
         Response::Note | Response::Used => {
             matches!(kind, ElementKind::Fact | ElementKind::Caution)
         }
-        Response::Later | Response::Revise => true,
+        Response::Later | Response::Revise | Response::NotApplicable => true,
         Response::Resolve => kind == ElementKind::Commitment,
-        Response::Followed | Response::Adapted | Response::Declined | Response::NotApplicable => {
-            kind.is_procedure_like()
-        }
+        Response::Followed | Response::Adapted | Response::Declined => kind.is_procedure_like(),
     }
 }
 
@@ -119,7 +117,9 @@ pub fn apply_response(
     row.insistent = false;
     if applies_to(input.response, row.kind) && row.state.is_live() {
         match input.response {
-            Response::Note | Response::Used => {
+            // Weighed, and no part of the work in hand: it rests while that
+            // work goes on calling it.
+            Response::Note | Response::Used | Response::Declined | Response::NotApplicable => {
                 txn.put_rest(&RestRow {
                     node,
                     session: session.id.clone(),
@@ -139,11 +139,7 @@ pub fn apply_response(
                 row.lease_trigger = None;
                 row.lease_c = None;
             }
-            Response::Followed
-            | Response::Adapted
-            | Response::Declined
-            | Response::NotApplicable
-            | Response::Revise => {}
+            Response::Followed | Response::Adapted | Response::Revise => {}
         }
     }
     txn.put_element_node(&row)?;
@@ -310,7 +306,10 @@ mod tests {
             (Response::Followed, vec![Procedure, Caution]),
             (Response::Adapted, vec![Procedure, Caution]),
             (Response::Declined, vec![Procedure, Caution]),
-            (Response::NotApplicable, vec![Procedure, Caution]),
+            (
+                Response::NotApplicable,
+                vec![Fact, Commitment, Procedure, Caution],
+            ),
             (Response::Revise, vec![Fact, Commitment, Procedure, Caution]),
         ] {
             for kind in [Fact, Commitment, Procedure, Caution] {

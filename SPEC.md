@@ -447,7 +447,7 @@ Strength is never used here. Keys 5 and 7 are compared one after the other, neve
 - One line per element: its id, its kind, its gist, and for a procedure or caution its `why`. A stub or a trace is its gist alone. A line is cut to `LINE_MAX` characters.
 - Lines are taken in order while they fit. The first line that does not fit ends the list; no later, shorter line is taken in its place.
 - The list is printed in a frame of kind `offered`. The frame is not counted.
-- When the pending list (section 9.5) is not empty, a last line inside the frame, not counted in the allowance, reads `<n> more called: answer the above, or mem pending`.
+- When the pending list (section 9.5) is not empty, a last line inside the frame, not counted in the allowance, reads `<n> more wait their turn and need no answer; mem pending lists them`.
 
 Two other frames can follow the offered list at a prompt point. Neither is counted in the allowance, and neither waits for anything: the rating question (section 14) and the line that an idle pass is due (section 17).
 
@@ -586,11 +586,15 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 | `used` | fact, caution | Released, with a rest |
 | `later` | all | `leased`. `lease_until` is the stated number of rounds from `now`, default `LEASE`; `lease_trigger` is the trigger if one was given; `lease_c` is empty |
 | `resolve` | commitment | `resolved` |
-| `followed`, `adapted`, `declined`, `not_applicable` | procedure, caution | Released for this turn |
+| `followed`, `adapted` | procedure, caution | Released for this turn |
+| `declined` | procedure, caution | Released, with a rest |
+| `not_applicable` | all | Released, with a rest |
 | `revise` | all | A new version (section 19) |
 
 - **Released for this turn:** the element is not presented again in this turn, re-presentations included. It can be offered again in the next turn in which it is called.
 - **Released, with a rest:** as above, and a rest is stored for the element and the session, with `rest_until` the session's turn count plus `REST`. A rest stops offers only in the session that gave it. It ends at the close of a later turn of that session in which the element was not called at any point, or when the session's turn count reaches `rest_until`, or when the session ends, whichever is first.
+- **Why `declined` and `not_applicable` rest.** Each says the element was weighed and has no part in the work in hand. Offered again at the next turn of the same work, it could only be given the same answer. The rest lasts while that work goes on calling it and no longer: when a turn passes without a call, the rest ends, and the element is offered the next time the work comes back to it. A rest is not a weight. What makes such an element come less in later sessions is the attention it was given: one answered with little thought is charged as section 13 says.
+- **Several at once.** One response may name several elements. The response, with its note and what `later` was given, goes to each in the order named, as if each had been answered alone in that step; an element named twice is answered once. All are answered or none: if one is refused, the refusal names it and nothing has changed. One response point follows the last. The thinking of the step is divided among them as section 11 says for any step that operates on several elements. In an idle pass a response names one element.
 - **No response** on a `called` showing gives no rest and, unless the occasion was attended, sets `insistent`: next time the element goes first in its ring. Any response clears it, a bare one included.
 - **A lease ends** at the start of round `lease_until`, or in the turn `lease_trigger` fires, or as section 9.1 says for a cooled-off element. The element is then `active`. A `standing` element that was leased is `active` when the lease ends.
 - A response that does not apply to the element's kind is recorded as given and releases the occasion for this turn. It changes no state and gives no rest.
@@ -1458,7 +1462,7 @@ Input: "Publish batch 8. Notice: batch 7 was rejected: no manifest checksum."
 | P2 | yes | 0 | 0 | 0 | 0.7 | 0 |
 | F1 | no | 0 | 0 | 0 | 0.8 | 1, by meaning |
 
-Order in ring 0: P2 is insistent, so P2 first, then P1. Ring 1 is not looked at, because ring 0 had elements to offer. F1 is on the pending list, and the offered frame ends with `1 more called: answer the above, or mem pending`.
+Order in ring 0: P2 is insistent, so P2 first, then P1. Ring 1 is not looked at, because ring 0 had elements to offer. F1 is on the pending list, and the offered frame ends with `1 more wait their turn and need no answer; mem pending lists them`.
 
 **The turn.** 2,000 thinking tokens in all.
 
@@ -1543,7 +1547,7 @@ Input: "Send last night's batch up to the archive." The word `publish` is absent
 | F1 | 0 | 0 | 0.8 × 0.0375 = 0.03 | 0.03 | 0.3 | 1, by relation to S1 |
 | P1 | 0 | 0 | 0.8 × 0 = 0 | 0 | 0.7 | 1, by meaning alone |
 
-Ring 0 is empty: no trigger fired, nothing is in hand, nothing is recent. Nothing has been offered, so ring 1 is looked at and gives one element. Order in ring 1: none is a slow return, none insistent, none never shown, none a commitment; P2 has the largest `rel`. **P2 is offered, alone.** Pending: F1, then P1, in the order of `rel`; the frame ends with `2 more called: answer the above, or mem pending`.
+Ring 0 is empty: no trigger fired, nothing is in hand, nothing is recent. Nothing has been offered, so ring 1 is looked at and gives one element. Order in ring 1: none is a slow return, none insistent, none never shown, none a commitment; P2 has the largest `rel`. **P2 is offered, alone.** Pending: F1, then P1, in the order of `rel`; the frame ends with `2 more wait their turn and need no answer; mem pending lists them`.
 
 By wording alone P1 would have come first: it is nearer. By kind alone P1 would have come before F1. Attention that was earned outranks both.
 

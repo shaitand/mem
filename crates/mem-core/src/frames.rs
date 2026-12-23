@@ -272,7 +272,7 @@ pub fn lines_that_fit(lines: &[String], allowance: usize) -> usize {
 /// The last line of an offered frame when the pending list is not empty
 /// (section 9.3). It is not counted in the allowance.
 pub fn pending_note(waiting: usize) -> String {
-    format!("{waiting} more called: answer the above, or mem pending")
+    format!("{waiting} more wait their turn and need no answer; mem pending lists them")
 }
 
 #[cfg(test)]
@@ -398,7 +398,7 @@ mod tests {
     fn r9_3_6_the_pending_note_reads_as_the_specification_writes_it() {
         assert_eq!(
             pending_note(2),
-            "2 more called: answer the above, or mem pending"
+            "2 more wait their turn and need no answer; mem pending lists them"
         );
     }
 

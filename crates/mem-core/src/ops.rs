@@ -90,6 +90,46 @@ fn element_id(args: &Map<String, Value>, name: &str) -> MemResult<ElementId> {
     }
 }
 
+/// The elements a response names: `ids`, a list, or `id`, one id or
+/// several with commas between them. Each is named once, in the order
+/// given.
+fn element_ids(args: &Map<String, Value>) -> MemResult<Vec<ElementId>> {
+    let named: Vec<String> = match args.get("ids") {
+        None | Some(Value::Null) => required(args, "id")?
+            .split(',')
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect(),
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|id| id.as_str().map(|id| id.trim().to_owned()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("`ids` is not a list of ids"))?,
+        Some(_) => return Err(bad("`ids` is not a list of ids")),
+    };
+    let mut ids = Vec::new();
+    for name in &named {
+        match name.parse::<IdRef>() {
+            Ok(IdRef::Element(id)) => {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Ok(_) => {
+                return Err(MemError::refused(
+                    ErrorCode::UnknownId,
+                    format!("{name}: no element has that id"),
+                ));
+            }
+            Err(_) => return Err(bad(format!("`{name}` is not an id"))),
+        }
+    }
+    if ids.is_empty() {
+        return Err(bad("`id` is missing"));
+    }
+    Ok(ids)
+}
+
 fn trigger(value: &Value) -> MemResult<TriggerInput> {
     let map = value
         .as_object()
@@ -318,7 +358,7 @@ impl Handler<'_, '_> {
                 done(json!({ "frames": [outcome.frame], "total": outcome.total }))
             }
             Operation::Respond => {
-                let id = element_id(&args, "id")?;
+                let elements = element_ids(&args)?;
                 let response: Response = named(
                     args.get("response")
                         .ok_or_else(|| bad("`response` is missing"))?,
@@ -338,13 +378,24 @@ impl Handler<'_, '_> {
                     trigger: lease_trigger,
                     step: None,
                 };
-                let line = format!("{} recorded for {}", args["response"], IdRef::Element(id));
+                let line = format!(
+                    "{} recorded for {}",
+                    args["response"],
+                    elements
+                        .iter()
+                        .map(|id| IdRef::Element(*id).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
                 if engine.in_pass(session)? {
+                    let [id] = elements[..] else {
+                        return Err(bad("an idle pass reviews one element at a time"));
+                    };
                     engine.respond_in_pass(session, id, &input, &call)?;
                     return done(json!({ "frames": [reply_frame(&[line])] }));
                 }
                 self.ensure_turn(&args)?;
-                let (_, point) = engine.respond(self.session()?, id, &input, &call)?;
+                let (_, point) = engine.respond_each(self.session()?, &elements, &input, &call)?;
                 done(json!({
                     "point": IdRef::Point(point.outcome.point).to_string(),
                     "frames": frames_of(Some(reply_frame(&[line])), point.frames),

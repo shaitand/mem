@@ -28,7 +28,7 @@ For the model (each is also a tool of the tool server):
             [--check JSON] [--expect seen|not_seen] [--source ID]...
   mem look ID
   mem search WORDS... [--mode plain|cover|exact] [--page N]
-  mem respond ID RESPONSE [--note TEXT] [--rounds N] [--trigger TYPE:PATTERN]
+  mem respond ID[,ID...] RESPONSE [--note TEXT] [--rounds N] [--trigger TYPE:PATTERN]
   mem revise ID [any field of write except --kind]
   mem fade ID
   mem list [--page N]

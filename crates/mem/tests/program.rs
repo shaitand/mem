@@ -286,7 +286,7 @@ fn r30_3_a_refusal_names_its_code_and_fails_the_command() {
     assert_eq!(malformed.code, 2);
     assert_eq!(program.stats()["elements"], 0);
     let help = program.run(None, &["help"]).ok();
-    assert!(help.contains("mem respond ID RESPONSE"));
+    assert!(help.contains("mem respond ID[,ID...] RESPONSE"));
 }
 
 #[test]
@@ -339,7 +339,8 @@ fn r22_2_the_number_of_shards_is_the_configured_one_and_is_kept() {
     program.wait_until_stopped();
     std::fs::write(
         program.home().join("config.json"),
-        json!({ "store_shards": 8 }).to_string(),
+        // The wait for a start stays long: this is a debug build among others.
+        json!({ "store_shards": 8, "serve_wait": 60_000 }).to_string(),
     )
     .expect("the configuration");
     let health: Value =

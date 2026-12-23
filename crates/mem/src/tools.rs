@@ -13,9 +13,10 @@ use serde_json::{Map, Value, json};
 /// in the context of every session.
 pub const INSTRUCTIONS: &str = "A memory that calls its own contents to mind. A block that \
 opens with a tag whose first word is memory (memory offered, memory pending and so on) is the \
-memory speaking: elements it is reminding you of, with their ids. Consider each one and answer \
-it with mem_respond, even if only to say `later`: an element left unanswered comes back more \
-insistently. Answer an element when you weigh it, in the same reply as the step it bears on, \
+memory speaking: elements it is reminding you of, with their ids. Consider each element of an \
+offered block and answer it with mem_respond, even if only to say `later`: one left \
+unanswered comes back more insistently. The pending list is what waits its turn; nothing on \
+it needs an answer. Answer an element when you weigh it, in the same reply as the step it bears on, \
 not at the end of the work. A procedure or caution is something to weigh, not an order; \
 `declined` and `not_applicable` are honest answers. Write what is worth keeping with \
 mem_write, look things up with mem_search, and use mem_fade on an element that came up but \
@@ -110,20 +111,25 @@ pub fn describe(op: Operation) -> Option<(&'static str, Value)> {
             ),
         ),
         Operation::Respond => (
-            "Answer an element the memory brought up.",
+            "Answer an element the memory brought up, or several that take the same answer.",
             object(
                 json!({
                     "id": id(),
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "In place of id: several elements that take the same answer, such as [\"e3\", \"e7\"] with not_applicable. All are answered or none.",
+                    },
                     "response": {
                         "type": "string",
                         "enum": ["note", "used", "later", "resolve", "followed", "adapted", "declined", "not_applicable"],
-                        "description": "Fact or caution: note, used. Commitment: resolve. Procedure or caution: followed, adapted, declined, not_applicable. Any: later.",
+                        "description": "Fact or caution: note, used. Commitment: resolve. Procedure or caution: followed, adapted, declined. Any: later, not_applicable. An element answered declined or not_applicable stays away while the same work goes on.",
                     },
                     "note": text("A word on why, kept with the answer."),
                     "rounds": { "type": "integer", "minimum": 1, "description": "With later: bring it back after this many rounds." },
                     "trigger": { "description": "With later: bring it back on this instead.", "type": "object" },
                 }),
-                &["id", "response"],
+                &["response"],
             ),
         ),
         Operation::Revise => {
