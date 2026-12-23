@@ -157,6 +157,12 @@ pub enum Check {
     },
 }
 
+impl Check {
+    /// The forms a check is written in, for a description or a refusal.
+    pub const FORMS: &'static str = "{check: tool_called, name}, {check: path_touched, glob}, \
+        {check: command_ran, regex}, {check: file_contains, glob, regex}";
+}
+
 /// An element's `check` with its `expect` (section 5.2).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CheckSpec {
@@ -398,6 +404,32 @@ mod tests {
             r#"{"check":"tool_called","name":"Bash","expect":"seen"}"#
         );
         assert_eq!(serde_json::from_str::<CheckSpec>(&json).unwrap(), check);
+    }
+
+    #[test]
+    fn r12_every_form_a_check_is_said_to_take_is_read() {
+        // `Check::FORMS` is what the model is told; each form in it, given
+        // a value for every field it names, is a check.
+        let forms: Vec<&str> = Check::FORMS
+            .split('}')
+            .map(|form| form.trim_start_matches([',', ' ', '{']))
+            .filter(|form| !form.is_empty())
+            .collect();
+        assert_eq!(forms.len(), 4, "{forms:?}");
+        for form in forms {
+            let mut fields = form.split(", ");
+            let name = fields
+                .next()
+                .and_then(|first| first.strip_prefix("check: "))
+                .expect("the form opens with its name");
+            let mut given = serde_json::Map::new();
+            given.insert("check".into(), name.into());
+            for field in fields {
+                given.insert(field.into(), "x".into());
+            }
+            let read = serde_json::from_value::<Check>(given.into());
+            assert!(read.is_ok(), "{form}: {read:?}");
+        }
     }
 
     #[test]

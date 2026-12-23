@@ -23,7 +23,7 @@ use crate::triggers::{TriggerInput, find_or_make, normal_spec};
 use crate::turn_close::{META_TURNS_CLOSED, META_TURNS_UNMEASURED, count_of};
 use crate::versions::{ReviseInput, WriteInput};
 use mem_types::{
-    AttentionReport, CheckSpec, DocId, DocumentRow, ElementForm, ElementId, ElementKind,
+    AttentionReport, Check, CheckSpec, DocId, DocumentRow, ElementForm, ElementId, ElementKind,
     ElementState, ErrorCode, IdRef, MemError, MemResult, NodeId, Operation, PointId, Rating, Reply,
     Request, RequestRecord, Response, SearchMode, SessionId, TriggerType, WallMs,
 };
@@ -143,7 +143,9 @@ fn check(args: &Map<String, Value>) -> MemResult<Option<CheckSpec>> {
         spec.insert("expect".to_owned(), expect.clone());
     }
     spec.entry("expect").or_insert_with(|| json!("seen"));
-    named(&Value::Object(spec), "the check").map(Some)
+    serde_json::from_value(Value::Object(spec))
+        .map(Some)
+        .map_err(|_| bad(format!("the check is not one of {}", Check::FORMS)))
 }
 
 fn write_input(args: &Map<String, Value>) -> MemResult<WriteInput> {

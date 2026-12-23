@@ -6,7 +6,7 @@
 //! each, used by both, so that a tool and its command take the same
 //! arguments.
 
-use mem_types::Operation;
+use mem_types::{Check, Operation};
 use serde_json::{Map, Value, json};
 
 /// What the tool server tells the model about itself: short, because it is
@@ -52,7 +52,7 @@ fn element_fields() -> Map<String, Value> {
         "why": text("Procedure or caution: the reason, so it can be weighed."),
         "check": {
             "type": "object",
-            "description": "Procedure or caution: how to tell it was followed. One of {from: tool_called, name}, {from: path_touched, glob}, {from: command_ran, regex}, {from: file_contains, glob, regex}.",
+            "description": format!("Procedure or caution: how to tell it was followed. One of {}.", Check::FORMS),
         },
         "expect": { "type": "string", "enum": ["seen", "not_seen"] },
         "sources": {

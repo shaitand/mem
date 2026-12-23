@@ -608,6 +608,8 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 
 The first three are evaluated by the store from the turn's list of actions. Regexes are of the linear-time kind, with no look-around and no back-references, at most `REGEX_MAX` characters.
 
+A check is written as an object: its `check` field names the row and the other fields are that row's arguments, as in `{"check": "path_touched", "glob": "db/schema/**"}`. `expect` goes beside it or inside it and is `seen` when not given. Any other shape is refused with `bad_argument`, and the refusal lists the four forms.
+
 | `complied` | Condition (first that applies) |
 |---|---|
 | `unknown` | The element has no `check`; or the response is `adapted`; or the evaluation was skipped, failed or passed its deadline |

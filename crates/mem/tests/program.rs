@@ -370,10 +370,13 @@ impl Raw {
     }
 
     fn send(&mut self, line: &str) -> Option<Value> {
+        // The line goes in one write, and a failed write still reads: the
+        // store process answers an over-long line and closes as soon as it
+        // has read REQ_MAX of it, which can be before the rest is written.
         let stream = self.0.get_mut();
-        stream.write_all(line.as_bytes()).ok()?;
-        stream.write_all(b"\n").ok()?;
-        stream.flush().ok()?;
+        let _ = stream
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| stream.flush());
         let mut answer = String::new();
         match self.0.read_line(&mut answer) {
             Ok(n) if n > 0 => serde_json::from_str(&answer).ok(),

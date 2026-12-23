@@ -370,3 +370,46 @@ fn r17_an_idle_pass_runs_through_requests() {
         ErrorCode::NotDue
     );
 }
+
+#[test]
+fn r12_a_check_is_written_in_the_forms_the_model_is_told() {
+    let world = world();
+    let client = Client::new(&world);
+    let write = |check: Value| {
+        json!({
+            "kind": "caution",
+            "gist": "generated files are not edited by hand",
+            "do": "change the template",
+            "why": "the next build overwrites them",
+            "check": check,
+            "expect": "not_seen",
+        })
+    };
+    for check in [
+        json!({ "check": "tool_called", "name": "Edit" }),
+        json!({ "check": "path_touched", "glob": "db/schema/**" }),
+        json!({ "check": "command_ran", "regex": "gen\\.sh" }),
+        json!({ "check": "file_contains", "glob": "db/**", "regex": "generated" }),
+    ] {
+        let result = client.ok(None, "write", write(check.clone()));
+        assert!(result["id"].as_str().is_some(), "{check}: {result}");
+    }
+    // Any other shape is refused, and the refusal says what a check is.
+    let request = client.request(
+        Some("s1"),
+        None,
+        "write",
+        write(json!({ "from": "path_touched", "glob": "db/schema/**" })),
+    );
+    match client.send(&request).expect("an operation").outcome {
+        Outcome::Failed(error) => {
+            assert_eq!(error.code, ErrorCode::BadArgument);
+            assert!(
+                error.message.contains(mem_types::Check::FORMS),
+                "{}",
+                error.message
+            );
+        }
+        Outcome::Done(result) => panic!("the write was applied: {result}"),
+    }
+}

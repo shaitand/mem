@@ -426,7 +426,7 @@ mod tests {
                 "--source",
                 "c2",
                 "--check",
-                r#"{"from":"tool_called","name":"Bash"}"#,
+                r#"{"check":"tool_called","name":"Bash"}"#,
             ]),
         )
         .expect("arguments");
@@ -440,7 +440,7 @@ mod tests {
                     { "type": "path", "pattern": "src/**/*.rs" },
                 ],
                 "sources": ["e1", "c2"],
-                "check": { "from": "tool_called", "name": "Bash" },
+                "check": { "check": "tool_called", "name": "Bash" },
             })
         );
     }
