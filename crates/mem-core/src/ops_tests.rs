@@ -415,7 +415,7 @@ fn r12_a_check_is_written_in_the_forms_the_model_is_told() {
 }
 
 #[test]
-fn r12_what_is_answered_not_applicable_rests_while_the_same_work_goes_on() {
+fn r12_what_is_set_aside_stays_away_for_the_whole_rest() {
     let world = world();
     let client = Client::new(&world);
     let written = |kind: &str, gist: &str| {
@@ -488,17 +488,39 @@ fn r12_what_is_answered_not_applicable_rests_while_the_same_work_goes_on() {
     }
     client.ok(None, "close-turn", json!({}));
 
-    // A turn of other work, in which nothing calls them, ends the rests.
+    // A turn of other work, in which nothing calls them, does not end the
+    // rests.
     let other = offered("the weather report for tomorrow");
     for (id, _) in &ids {
         assert!(!other.contains(id.as_str()), "{id}: {other}");
     }
     client.ok(None, "close-turn", json!({}));
 
-    // The work comes back, and so do they.
+    // The work comes back. What was set aside is still away.
     let back = offered(INPUT);
     for (id, response) in &ids {
-        assert!(back.contains(id.as_str()), "{id} {response}: {back}");
+        assert_eq!(
+            back.contains(id.as_str()),
+            *response == "followed",
+            "{id} {response}: {back}"
+        );
+    }
+
+    // The harness ends the session and takes it up again under the same
+    // id. The rests are still in force.
+    client.ok(None, "end-session", json!({}));
+    let resumed = offered(INPUT);
+    for (id, response) in &ids {
+        if *response != "followed" {
+            assert!(!resumed.contains(id.as_str()), "{id}: {resumed}");
+        }
+    }
+    client.ok(None, "close-turn", json!({}));
+
+    // The fifth turn after the answers: the rests have run out.
+    let fifth = offered(INPUT);
+    for (id, response) in &ids {
+        assert!(fifth.contains(id.as_str()), "{id} {response}: {fifth}");
     }
 }
 
@@ -584,4 +606,57 @@ fn r12_one_answer_may_name_several_elements_and_is_given_to_all_or_none() {
             .join("\n")
             .contains(&format!("recorded for {}\n", ids[2]))
     );
+}
+
+#[test]
+fn r12_a_rest_counts_inputs_not_turns() {
+    let world = world();
+    let client = Client::new(&world);
+    let written = client.ok(
+        None,
+        "write",
+        json!({
+            "kind": "fact",
+            "gist": "batch numbers restart each year",
+            "triggers": [{ "type": "keyword", "pattern": "publish" }],
+        }),
+    );
+    let id = written["id"].as_str().unwrap().to_owned();
+    client.ok(None, "close-turn", json!({}));
+    world.age();
+
+    // Whether the prompt point of a turn opened under `input_id` offers it.
+    let offered = |input_id: &str| {
+        client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": INPUT, "input_id": input_id, "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+        frames(&point).join("\n").contains(id.as_str())
+    };
+
+    assert!(offered("a"));
+    let answered = client.ok(
+        Some(1),
+        "respond",
+        json!({ "id": id, "response": "not_applicable" }),
+    );
+    client.ok(None, "shown", json!({ "point": answered["point"] }));
+    client.ok(None, "close-turn", json!({}));
+
+    // The harness opens six more turns under the same input: its own
+    // notices, and messages sent while the model works. None of them counts.
+    for turn in 0..6 {
+        assert!(!offered("a"), "turn {turn} of the same input");
+        client.ok(None, "close-turn", json!({}));
+    }
+    // Four further inputs, and it is still away.
+    for input in ["b", "c", "d", "e"] {
+        assert!(!offered(input), "input {input}");
+        client.ok(None, "close-turn", json!({}));
+    }
+    // The fifth further input: the rest has run out.
+    assert!(offered("f"));
 }

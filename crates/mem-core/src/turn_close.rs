@@ -202,20 +202,13 @@ fn shown_before_action(txn: &dyn Txn, turn: &TurnRow, occasion: &OccasionRecord)
         .map_or(past_all, |action| action.index))
 }
 
-/// Ends the rests of step 9: a rest given by this session in an earlier
-/// turn ends if the element was not called at any point of this turn, or
-/// when the session's turn count has reached `rest_until`.
-fn end_rests(
-    txn: &mut dyn Txn,
-    env: &Env<'_>,
-    session: &SessionRow,
-    turn: &TurnRow,
-) -> MemResult<()> {
+/// Ends the rests of step 9: a rest ends when the session's turn count has
+/// reached `rest_until`, and for no other reason. A turn in which the
+/// element was not called does not end it, and neither does the end of the
+/// session, which may be taken up again under the same id.
+fn end_rests(txn: &mut dyn Txn, session: &SessionRow) -> MemResult<()> {
     for rest in txn.rests_of_session(&session.id)? {
-        let given_at = rest.rest_until.saturating_sub(env.config.rest);
-        let given_earlier = given_at < session.turn_count;
-        let run_out = session.turn_count >= rest.rest_until;
-        if run_out || (given_earlier && !turn.called_at_rest.contains(&rest.node)) {
+        if session.turn_count >= rest.rest_until {
             txn.delete_rest(rest.node, &session.id)?;
         }
     }
@@ -465,7 +458,7 @@ pub fn close_turn(
     }
 
     // Step 9: rests, `complied`, and the occasion records.
-    end_rests(txn, env, &session, &turn)?;
+    end_rests(txn, &session)?;
     let actions = txn.actions_of_turn(turn.number)?;
     for mut occasion in occasions {
         if let Some(node) = txn.element_node(occasion.node)?

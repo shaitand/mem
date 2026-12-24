@@ -482,6 +482,7 @@ impl Handler<'_, '_> {
                         first_reply: number(&args, "first_reply")?.or(self.request.step),
                         wall: self.wall,
                         working_folder: text(&args, "working_folder")?,
+                        cut: false,
                     },
                 )?;
                 done(json!({ "turn": opened.turn.get() }))

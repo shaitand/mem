@@ -201,7 +201,7 @@ All in one row of the store.
 | Session | `id`; turn count (starts 0); its open round; ended or not; the wall time of its last request (read only by section 22.1, rule 9) |
 | Turn | Number; session; input id and segment; `input_text`; the list of actions (name and argument text, in order); each point, with its id, the context (each node and its presence) at it and whether it was confirmed shown; the context at the close; the elements called while at rest; total thinking; measured or not; the attention method |
 | Round | Number (given at its close); session; its turns; a rating held until its last turn closes; rating; `e`; total thinking |
-| Rest | Element node; session; `rest_until`: that session's turn count at which the rest ends at the latest. One per element and session |
+| Rest | Element node; session; `rest_until`: that session's turn count at which the rest ends. One per element and session |
 | Pass | An id; the stored selection, in order; the reviews done; open or ended; the turn set aside, if any |
 
 ### 5.9 Pairs
@@ -592,8 +592,8 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 | `revise` | all | A new version (section 19) |
 
 - **Released for this turn:** the element is not presented again in this turn, re-presentations included. It can be offered again in the next turn in which it is called.
-- **Released, with a rest:** as above, and a rest is stored for the element and the session, with `rest_until` the session's turn count plus `REST`. A rest stops offers only in the session that gave it. It ends at the close of a later turn of that session in which the element was not called at any point, or when the session's turn count reaches `rest_until`, or when the session ends, whichever is first.
-- **Why `declined` and `not_applicable` rest.** Each says the element was weighed and has no part in the work in hand. Offered again at the next turn of the same work, it could only be given the same answer. The rest lasts while that work goes on calling it and no longer: when a turn passes without a call, the rest ends, and the element is offered the next time the work comes back to it. A rest is not a weight. What makes such an element come less in later sessions is the attention it was given: one answered with little thought is charged as section 13 says.
+- **Released, with a rest:** as above, and a rest is stored for the element and the session, with `rest_until` the session's turn count plus `REST`. A rest stops offers only in the session that gave it. It is counted in inputs, not in turns: when the session opens a turn on the input it already had (a long run cut at `T_CALLS`, a notice of the harness's own, a message sent while the model works), every rest of the session is put forward by one. Such a turn carries the input id of the turn before it, or is a cut. A rest ends when a turn opens on a new input with the session's turn count at `rest_until`, and for no other reason. A turn in which the element is not called does not end it. Neither does the harness saying that the session has ended (section 22.1, rule 9). An answer given to an element at rest starts the rest anew.
+- **Why `declined` and `not_applicable` rest.** Each says the element was weighed and has no part in the work in hand. Offered again at the next turn of the same work, it could only be given the same answer. So it stays away for `REST` inputs, whether or not the work goes on calling it in each of them: work comes and goes within a few turns, and an element that returned after every turn that happened not to call it would be set aside over and over. A rest is not a weight. What makes such an element come less in later sessions is the attention it was given: one answered with little thought is charged as section 13 says.
 - **Several at once.** One response may name several elements. The response, with its note and what `later` was given, goes to each in the order named, as if each had been answered alone in that step; an element named twice is answered once. All are answered or none: if one is refused, the refusal names it and nothing has changed. One response point follows the last. The thinking of the step is divided among them as section 11 says for any step that operates on several elements. In an idle pass a response names one element.
 - **No response** on a `called` showing gives no rest and, unless the occasion was attended, sets `insistent`: next time the element goes first in its ring. Any response clears it, a bare one included.
 - **A lease ends** at the start of round `lease_until`, or in the turn `lease_trigger` fires, or as section 9.1 says for a cooled-off element. The element is then `active`. A `standing` element that was leased is `active` when the lease ends.
@@ -640,7 +640,7 @@ Applied in this order.
 6. **Regret.** For each trace that was attended, in the order the occasions were opened: section 16.
 7. **Pulls on return** (below).
 8. **Situations.** Every situation in the final context of a turn with a measured occasion gets `last_attended = now`.
-9. **Rests and records.** A rest given by this session in an earlier turn ends if the element was not called at any point of this turn. `complied` is worked out. The occasion records are written.
+9. **Rests and records.** A rest whose `rest_until` the session's turn count has reached ends. `complied` is worked out. The occasion records are written.
 
 **The occasion table** (step 5). `s_mean` is the stored value: the one left by the last round close.
 
@@ -671,7 +671,7 @@ An attended occasion also sets `last_attended = now`, sets `recent_from = now` u
 
 ## 14. Closing a round
 
-**The rating.** The rating of a round may be given from the opening of its last turn until its session opens its next turn. The first output of the turn that completes a round, a turn opened by a `T_CALLS` cut included, ends with one frame:
+**The rating.** A round is complete when it has `N_ROUND` turns. Its rating may be given from the opening of the turn that completes it until its session opens a turn on a new input. A turn opened on the input the session already had (section 12: a `T_CALLS` cut, a notice of the harness's own, a message sent while the model works) joins a complete round that has no rating and does not close it, so a round may hold more than `N_ROUND` turns. The first output of each turn opened in a complete round ends with one frame:
 
 ```
 <memory rate>
@@ -679,10 +679,11 @@ Before you finish: was this stretch of work worse than usual, about usual, or be
 </memory>
 ```
 
-- A rating given while that turn is open is held, and applied when the turn closes. The round then closes at once.
+- A rating given while a turn of the session is open is held, and applied when that turn closes. The round then closes at once.
 - A harness that can ask after the turn has closed may do so instead. That rating closes the round at once.
 - A rating given at any other time is refused with `no_round_to_rate`.
-- A round with no rating closes, as its own transaction, before the opening of the session's next turn is applied, or when the session ends.
+- A complete round with no rating closes, as its own transaction, before the opening of the session's next turn on a new input is applied. A round of a session that is ended (section 22.1, rule 9) closes with no rating, complete or not.
+- The harness saying that the session has ended closes no round. A rating asked for before the session's process stopped is taken after it.
 
 A round close is applied in this order.
 
@@ -976,7 +977,7 @@ These records are kept in a shape that allows a later export for training. Build
 6. **Bulk work is cut up.** Indexing, recomputing vectors and import run as transactions of at most `STORE_BATCH` rows each, so they never hold other writers out.
 7. **Operations that change what is learned run one after the other.** A turn close, a round close, a fade call, the end of an idle pass, a write and a revision each add 1 to `seq` in the store-wide row (section 5.7). Any two of them therefore conflict and commit one after the other, and the stored result must equal applying them singly in `seq` order. Conflicts found by row alone would let two of them commit a result that no order gives. A turn open, a point, a response, a report and a query do not write the store-wide row; each logs the `seq` it read. The order round closes commit in is the order of the rounds.
 8. **Weights belong to the store, not to a session.** Every session sees the same elements and the same numbers. An occasion, a turn, a round and a rest belong to one session.
-9. **An abandoned turn.** A turn whose session has made no request for `STALE_AFTER` of wall time is closed by the next request of any session, or by the check of an idle pass, as section 13 says for an abandoned turn. The session is then ended: its open round closes with the rating missing and its rests end. A later request that carries that session id reopens the session with a new round. This is the only use of wall time. It closes a turn; it adds and removes no attention.
+9. **A silent session.** A session that has made no request for `STALE_AFTER` of wall time is ended by the next request of any session, or by the check of an idle pass. A turn it left open is closed as section 13 says for an abandoned turn, and its open round closes with the rating missing. Its rests stay. A later request that carries that session id reopens the session with a new round. The harness saying that a session has ended does not end it: a harness stops a session's process whenever the user pauses, and takes the same session up again under the same id with the same work in hand. That closes the session's open turn and nothing else, so the round goes on when the session does and can still be rated. This is the only use of wall time. It closes a turn and a round; it adds and removes no attention.
 10. **Care of the file:** schema versions with migration from each earlier one, run in the store process before it serves, after a backup to a new file; a store whose schema is newer than the program is not opened: the command fails with `store_too_new` and hooks stay silent; an integrity check; a consistent backup to a new file while in use, taken on request and after every `BACKUP_EVERY` rounds closed, the last `BACKUP_KEEP` kept; export and import in a plain text format of one record per line that does not depend on the database engine. When the shipped calibration file's hash differs from the stored one, the calibration is computed again at start and nothing else changes; if it cannot be computed, the stored calibration stays in use until it can.
 11. **Rows of the relationship table can be found by target node,** so the elements with a weight to a node are found without reading every row.
 
@@ -1094,12 +1095,12 @@ A change of `X`, `N_ROUND` or `S0` on an existing store takes effect for new ent
 
 | Name | Default | Valid | What it decides |
 |---|---|---|---|
-| `N_ROUND` | 10 turns | 1 or more | How many turns share one rating |
+| `N_ROUND` | 10 turns | 1 or more | How many turns complete a round, which carries one rating |
 | `T_CALLS` | 30 actions | 1 or more | When a long run is cut into a new turn |
 | `RATE_WIN` | 50 ratings | 1 or more | How far back surprise looks |
 | `R_MAX` | 3 | 1 or more | Unattended called occasions before cooling off |
 | `LEASE` | 5 rounds | 1 or more | Length of a lease when none is stated |
-| `REST` | 5 turns | 1 or more | Longest rest |
+| `REST` | 5 inputs | 1 or more | How long a rest lasts, in inputs of its session |
 | `RECENT` | 3 rounds | 0 or more | How long "attended very recently" lasts |
 
 **Weights**
@@ -1199,9 +1200,9 @@ A change of `X`, `N_ROUND` or `S0` on an existing store takes effect for new ent
 | `STORE_RETRY` | 8 | 0 or more | Times a transaction is run again after a conflict |
 | `STORE_BATCH` | 200 rows | 1 or more | Size of one transaction of bulk work |
 | `STORE_SHARDS` | 4 | 1 or more | Files the store is spread over, each with its own line of writers; fixed when the store is made (section 22.2) |
-| `STALE_AFTER` | 24 hours | above 0 | When an abandoned turn is closed |
+| `STALE_AFTER` | 24 hours | above 0 | When a silent session is ended, and a turn it left open closed |
 | `BACKUP_EVERY`, `BACKUP_KEEP` | 50 rounds; 5 | 1 or more | How often a backup is taken; how many are kept |
-| `SERVE_WAIT`, `SERVE_IDLE` | 5 seconds; 10 minutes | above 0 | How long a client waits for the store process; how long it stays with no client |
+| `SERVE_WAIT`, `SERVE_IDLE` | 60 seconds; 10 minutes | above 0 | How long a client waits for the store process; how long it stays with no client |
 | `HOOK_DEADLINE` | 1,500 milliseconds | above 0 | Longest a hook command may take |
 | Large-store target | 100,000 vectors compared at a point (elements, traces and situations together); 100 milliseconds per point, the pending list included | fixed | The size and time the functional test states. Measured on the release build, on the reference machine named in the test's read-me, with 100,000 elements, 10,000 situations, three elements in hand and one situation present |
 
@@ -1276,6 +1277,8 @@ Where the sources were open, this document decided. Each is a choice that can be
 | 63 | Situations while a component is being replaced | None is found or created until the situations have been recomputed |
 | 64 | Interfaces | One JSON object per line; the session id is the harness's; ten tools and the idle commands for the model (section 30) |
 | 65 | Rule ids | A rule is named by its section and its place in it; one unit test per id (section 27) |
+| 66 | When a session ends | When it has been silent for `STALE_AFTER`. The harness's word that it ended only closes the open turn, because a harness stops and resumes the same session at every pause |
+| 67 | What a rest is counted in | Inputs of the session. A turn opened on the input the session already had puts each rest forward by one |
 
 ## 26. Known limits
 
@@ -1290,6 +1293,8 @@ Where the sources were open, this document decided. Each is a choice that can be
 - Attention in a turn is credited to everything in the context, not to what mattered in it. A node that happened to be present gains a part it did not earn.
 - A weight learned in an idle review is a share of the whole pass, so it is small.
 - A round whose session ends before its last turn closes unrated.
+- What a session's last, unfinished round earned is applied when that round closes: when the session is taken up again and completes it, or once the session has been silent for `STALE_AFTER`. Until then it is in no weight. A session that stops for good with a round half done teaches the store nothing from that round for a day.
+- The check for silent sessions reads every session record at the opening of each turn.
 - Meaning vectors are compared one by one with no index. This is sized for the large-store target of section 24 and not beyond.
 - An answer that is a sequence is returned in order only from one element or from one document.
 - In a small store a flat notes file read whole is complete, and the system can at best equal it on finding the answer, through the flat view, the covering query and the pending list; parts called by meaning alone come one at a time. Its advantage there is cost: it puts into the input only what the turn calls for, where a flat file spends its whole length every turn. When the file is too large to load or to attend to, the flat file stops being complete as well.
@@ -1564,7 +1569,7 @@ By wording alone P1 would have come first: it is nearer. By kind alone P1 would 
 **Turn close.** `s_mean` is 0.25.
 
 - P2 is attended: 720, a share of 0.36, above `s_mean`: no charge. `last_attended = 30`; `recent_from = 30`.
-- F1 is attended: 180, a share of 0.09, on a full call. It was attended below a typical act: `prune_weight + 1 × (0.25 - 0.09) / (1 + 1.15) = -0.09 + 0.0744186… = -0.0155813…`. `last_attended = 30`; `recent_from = 30`. It is at rest in this session until the session's fifth further turn, or the first turn in which it is not called.
+- F1 is attended: 180, a share of 0.09, on a full call. It was attended below a typical act: `prune_weight + 1 × (0.25 - 0.09) / (1 + 1.15) = -0.09 + 0.0744186… = -0.0155813…`. `last_attended = 30`; `recent_from = 30`. It is at rest in this session until the session's fifth further turn.
 - P1 is passed over: `prune_weight + 0.4 × 0.25 / (1 + 1.00) = 0.10 + 0.05 = 0.15`. Its strength is not above `S0`, so the limit on guesses does not apply; the charge stays under the work line in any case. `unanswered = 1`; `unanswered_c = 0.4`; `unanswered_top = 0.4`; it is `insistent`. It is not a miss: its neighbour P2, called in the same turn, was measured. No other entry of its row changes.
 - Final context: P2 and F1 in hand; S1 is 0.8 near to the closing context, so it is reused, present at 0.8. No trigger fired.
 - No pull: S1 was last attended 8 rounds ago, fewer than `RESCUE_QUIET`.
@@ -1737,7 +1742,7 @@ One command per hook point of the packaged harness. Each reads one JSON object f
 | Before a tool call | `session_id`, `transcript_path`, `cwd`, `tool_name`, `tool_input`, the call id | For a memory command: the report, and it announces the call for section 30.2. For an action: `point action` | For an action, the frames it was given, as text added for the model. Then it sends `shown` |
 | After a tool call | `session_id`, `tool_name`, `tool_input`, the call id | For an action: `acted` | Nothing |
 | The model stops | `session_id`, `transcript_path`, `cwd` | Tests the `file_contains` checks the store asks for, then `close-turn` | Nothing |
-| The session ends | `session_id` | `end-session`. Then it starts `idle_command` without waiting for it, if one is configured; otherwise `idle run` | Nothing |
+| The harness says the session has ended | `session_id` | `end-session`, which closes the session's open turn and nothing else (section 22.1, rule 9). Then it starts `idle_command` without waiting for it, if one is configured; otherwise `idle run` | Nothing |
 
 When an action would be a turn's `T_CALLS + 1`th, the store closes the turn and opens the next with the same input text inside the `point action` request; the frames of the new turn's prompt point come first.
 
@@ -1756,3 +1761,406 @@ The tool server lists twelve tools: the eleven commands of the model and `mem_st
 **On Linux.** The same package with `bin/mem` built for Linux. The pipe is a socket file, `mem.sock`, in the store's folder, and the folder is made searchable by its owner alone. A store process that is exiting closes its pipe before it lets go of the store, so a client that finds no pipe starts a store process again now and then while it waits, on every system: one started in that gap finds the store held and exits.
 
 **Seen in the packaged harness (two real sessions, December 2026).** The transcript keeps each reply's thinking-token figure but not the thinking text, so way 2 of section 11 has nothing to read. Both times the model weighed the offered elements in the replies after the prompt and after reading the files, and answered them in a later reply that carried no thinking of its own. By way 1 alone the answering step is the only one that operates on the element, so both turns were measured and neither credited any attention to an element. Way 3 of section 11 was added for this: the thinking from an element's showing to its answer.
+
+## 31. Scopes
+
+**Status: proposed.** Sections 31 to 33 are not built. Until they are, sections 1 to 30 describe the program as it is. Each of the three ends with what it changes in the earlier sections, and section 31.12 lists the points decided here that are open to change.
+
+A store has had one memory: every session saw the same elements and trained the same numbers (section 22.1, rule 8). A **scope** is a place in which a thing applies: everywhere, in one project, to one role, to one identity. An installation names its own scopes and says how they stand to one another. What a session learns is shared among the scopes it has loaded, each taking a part in proportion to how much of the session's attention that scope's knowledge has drawn. The rest stays where those scopes meet.
+
+What is stored is a table of three keys: element, node, scope. It is sparse. A scope holds a number for an element only where a part of what was earned was put there, and a session reads the sum of the scopes it has loaded, worked out at the moment of reading. Nothing is copied from one scope to another when a session starts.
+
+### 31.1 What a scope is
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique in the store. Letters, digits, `-`, `_`, `.` and `/`, at most `SCOPE_NAME_MAX` characters. The `/` is part of the name and means nothing to the program |
+| `about` | One line that says what the scope is for, at most `GIST_MAX` characters. It may be empty |
+| `about_vector`, `about_by` | The meaning vector of `about` and the id of the component that made it. Changed only when `about` or the component changes |
+| `parents[]` | The plain scopes it inherits from. No scope is its own ancestor. A scope given no parent has the root |
+| `mode` | The mode in which a session holds the scope when its stack names none (section 31.2). `full` unless set |
+| `created` | The round |
+
+- Every store has one **root**, named `root`, with no parent. It is an ancestor of every other scope.
+- A **plain scope** is made by `mem scope add`, or by the program for a project (section 31.2).
+- A **combined scope** stands for plain scopes held together, none of them an ancestor of another: two or more, or one where a session holds that one in less than `full` (section 31.2). It is made the first time a session sits in it. It has no `about`. It is written as its members' names in order of name, joined by `+`, and with one member as the name followed by `+`.
+- The **closure** of a plain scope is itself and its ancestors. The closure of a combined scope is itself, the closure of each member, and every combined scope of two or more members all of which lie in those closures. So what was learned of `role/reviewer` with `project/x` also applies to `role/reviewer` with `project/x` and `identity/k`.
+- Scope A is **under** scope B when B is in the closure of A and is not A. A scope under another is the **narrower** of the two.
+- A scope says where a thing applies. Nothing the model does is refused on its account (section 2, principle 4). It decides what a session is offered, where what it learns is kept, and, by its mode, which of the memory's own records a session may change.
+
+### 31.2 The seat of a session
+
+- A session names scopes in an order, its **stack**, at most `STACK_MAX` of them. They come, in this order, from the names in the client's environment variable `MEM_SCOPES`; from what `stack_by_agent` gives for the agent name the harness reports, where it reports one; and from the project's default stack. A name given twice counts at its first place. A name that is no scope is left out and the hook log says so; nothing fails.
+- A named scope that is in the closure of another named scope is dropped from the seat: it is loaded anyway. The mode it was named with is kept.
+- The **seat** of the session is the one scope left, where the session holds it `full`; otherwise the combined scope of those left. A session always holds its seat `full`: it is the session's own place.
+- The session **loads** the closure of its seat. A **view** is what a session with a given seat reads.
+- **Precedence** among loaded scopes, first that differs: the scope with more scopes in its closure (the narrower); the earlier place in the stack of the first named scope that has it in its closure; the name.
+- The stack is read at the prompt point and holds for the turn. A change of stack takes effect at the session's next prompt. The session record keeps the stack and the seat.
+
+**Modes.** A session holds each scope it loads in one of three modes. Each includes the one before it.
+
+| Mode | What the session may do in that scope |
+|---|---|
+| `read` | Its elements are visible and its records are read. Nothing in the scope is changed by the session |
+| `weights` | And the scope takes its share of what the session earns (section 31.8) |
+| `full` | And elements may be written to it, revised, moved into it or out of it, merged, and resolved there |
+
+- An entry of a stack is a name, or a name and a mode, written `name:mode`. Without a mode the scope's own `mode` is taken.
+- A loaded scope that the stack does not name is held in its own `mode`. A combined scope other than the seat is held in the least of the modes in which the session holds its members.
+- The mode belongs to the session's hold on the scope, not to the seat. Two sessions in the same seat may hold a scope differently. They read the same and are offered the same.
+- Attention to the elements of a scope held `read` is measured and credited as any other. What it earns stays in the seat.
+- A command of the user's given outside any session may name any scope of the store and is held to no mode.
+- A mode is an arrangement among those who share a store. It is not a lock: the files of a store can be read and changed by whoever can open them (section 28). Data that must be kept apart goes in an alternate store.
+
+**Projects.** Section 30.4 gave each project a store of its own, so that it began blank. A project is now a scope, and one store holds them all, so that a role or an identity can sit with any project and keep what it has learned.
+
+- The **shared store** is the folder `common` among the stores. A project's scope is `project/<name>`, with the hash of section 30.4 added where another project already has that name. Its only parent is the root. It is made at the project's first turn.
+- A project's default stack is its own scope and nothing else. It begins blank: the root holds only what was written there on the user's word (section 31.3).
+- The scope `global`, a child of the root, is made with the store. A project loads it only once it is told to, by adding it to the project's default stack. That is what "use the common store" now means: `mem store common` adds `global` to the default stack and `mem store project` takes it out. Neither changes what either scope holds.
+- A role or an identity is a plain scope like any other, such as `role/reviewer` or `identity/<name>`: a child of the root, added by the user, and loaded by the sessions that name it.
+- An identity scope is where cautions about an agent's own habits belong. They go with the agent into every project, and a habit is retrained there as anywhere: by a better choice that earns attention and comes first (principle 4).
+- **An alternate store.** The shared store is the default. A project whose data has to be kept apart is given another: `mem store use` with a name puts the project in the store `alternate/<name>` among the stores, and with a path in the store at that folder, which may be on other media. `mem store shared` brings it back. Neither store is changed by the move.
+- Nothing crosses between two stores: no element, no weight, no scope, no role or identity, nothing lent, nothing shared, no pair. A session reads and writes one store. A role or identity named in an alternate store is a scope of that store and begins there with nothing.
+- Several projects may be given the same alternate store. Each is then a scope of it, as it would be of the shared store, and scopes work the same inside any store.
+- A project keeps an entry of its own among the stores (`projects/<name>-<hash>/project.json`, as in section 30.4) that says which store it uses, its default stack and its write scope.
+- A store that a project already has from section 30.4 is an alternate store, and the project goes on using it. `mem store join` imports it into the shared store as the project's scope: ids are given anew and the old folder is left as it was. A project met for the first time uses the shared store.
+- Keeping apart means separate files in a separate folder, opened by a store process of their own. Who may read those files is for the system they are on to decide: the program does not encrypt them (section 28).
+- `MEM_HOME` still names one store outright.
+
+### 31.3 Where an element lives
+
+- Every element has a `scope`. It belongs to the node, not to a version.
+- An element is **visible** to a session when its scope is loaded by the session. An element that is not visible is, for that session, as if it were not stored: it is not called, not offered, not on the pending list, and not in a query, a list or a look.
+- `write` takes `scope`: any loaded scope the session holds `full`. Without it the element goes to the session's **write scope**: the seat, or the loaded scope the project's configuration names as `write_scope`, where the session holds that one `full`.
+- Narrowest is the default so that nothing spreads by accident. An element reaches a wider scope only by a write or a revision that names that scope. The model is told to write to the root or to `global` only on the user's word.
+- `revise` takes `scope`: any loaded scope the session holds `full`. It moves the element, all its versions with it, and changes nothing else. Records of scopes that no longer load it are left in place and do nothing.
+- Revising, moving, merging or resolving an element needs its scope held `full`. Answering it, fading it or shadowing it from a narrower scope does not: those change only what the session holds itself.
+- A command the mode does not cover is refused with `scope_mode`, which names the scope and the mode it is held in.
+- `look`, `list` and `search` take `all`: every element of the store, each one outside the view marked with its scope. Any other command that names an element outside the view is refused with `out_of_scope`.
+
+**Shadowing.** A narrower scope can hold its own form of an element from a wider one.
+
+- `write` takes `shadows`: the id of a visible element S of the same kind whose scope the new element's scope is under.
+- In a view that sees both, S is not called and not offered, and a query lists it marked `shadowed by` the new element's id.
+- The new element N has its own text, triggers and meaning vector. For every weight, N reads what S reads in that view and adds its own records to it (section 31.5), so N goes on following what the wider scope learns about S. N's own entries start at 0, the entry to itself included.
+- Where N is in hand, a weight another element holds to S counts as a weight to N.
+- A chain of shadows is read from the widest to the narrowest. Being shadowed moves S nowhere: it is simply not called in that view.
+
+### 31.4 What each scope keeps for an element
+
+There is one **record** for an element in a scope, made when something first has to be written to it. The fields of section 5.2 fall into three groups.
+
+| Group | Fields | Read by |
+|---|---|---|
+| Of the element | `id`, `node`, `kind`, `gist`, `body`, `triggers[]`, `when`, `do`, `why`, `check`, `sources[]`, `prev`, `meaning`, `meaning_by`, `scope`, `shadows`, `form`, `created`, `pruned_at`, `checked_weight`; and `state` where it is `resolved`, `superseded` or `pruned` | Every view that sees the element |
+| The layer, in each record | The relationship vector: every entry | Every view that loads the record's scope, summed (section 31.5) |
+| Of the view, in each record | `state` where it is `active`, `leased` or `standing`; `lease_until`, `lease_trigger`, `lease_c`; the four counters; `insistent`; `flagged`, `flag_strength`, `cooled_n`; `salience`, `sal_n`, `sal_seen[]`; `v_for`, `v_against`; `last_note`; `last_attended`, `last_reviewed`, `recent_from`, `last_shown`, `last_slow`; `time_fired`; `before_window`; and the accounts of section 31.6 | Only a session whose seat is the record's scope |
+
+- At writing, the record of the element's own scope is made with strength `S0`, the starting `prune_weight`, and an entry at 0 for each of its own triggers. The record of the writer's seat, where that is another scope, is made with `recent_from = now`.
+- A record that does not exist reads as: every entry 0; every view field as section 5.2 starts it, except that `recent_from` is empty. An element is recent only in the view that wrote it or attended it. In a view that has never shown it, it counts as never shown.
+- Each view has its own `s_mean`, `s_count`, `drawn` (section 31.8), rating window, `rated_better` and `rated_worse`, kept by seat: what a typical act of attention is, and how a rater usually rates, belong to the one who attends and rates. `H`, `rounds_closed`, `seq`, the calibration, triggers, situations and pairs stay store-wide. So does a rest, which belongs to a session.
+- In an entry other than the one to the pruning node, a record never holds less than 0. The entry to the pruning node may be of either sign in any record, so a narrower scope can hold an element nearer to pruning than the wider one does, or further from it.
+
+### 31.5 Reading
+
+- The **effective** value of an entry, for an element in a view, is the sum of that entry over the records of every loaded scope; plus what near siblings lend (section 31.7); plus, for an element that shadows another, the effective value of the same entry of the one it shadows.
+- Every rule of sections 8 to 17 that reads a weight, strength or `prune_weight` reads the effective value in the session's view: the three ways of being called, `rel`, the rings, the order of section 9.2, in work or out of it, the divisor `1 + strength` of a charge, the limits on a charge and on a pull, the choice of stage C.
+- Every rule that reads a field of the view reads the record of the session's seat and no other.
+- In the order of section 9.2 one key is added after the larger `rel` and before the kind: the element whose scope comes first in precedence (section 31.2). Narrower wins only between elements that have earned the same in this context.
+- Only visible elements are compared with the context. The meaning index is kept by scope.
+- A view may keep the sums it has worked out. Each record carries a version that every change to it advances, and a kept sum is used only while every record it was made from still has the version it had.
+
+### 31.6 Writing
+
+- A field of the view is written in the record of the session's seat and in no other: a lease, the counters, `insistent`, cooling off, salience, valence, recency.
+- Every change to an entry of a row is **shared** among the loaded scopes that see the element (section 31.8). This covers a charge, a pull on return, and what attention adds at a round close to strength, toward the pruning node and to the nodes of the context. Each of those scopes takes its part in its own record. The parts sum to the change, so the view that earned it reads the whole of it at once.
+- A limit that sections 13 to 15 put on a change is worked out on the effective value in the view, and the change that results is then shared.
+- **Accounts.** For each scope a seat has written to for an element, the seat's record keeps an account of what it put there: the tracked quantities of section 15 (`away`, `gain`, and the average of each entry), and, for the entry toward the pruning node, `put` and `settle_base`. `put` is the sum of everything this seat has added to that entry in that scope. Each part of a change enters the account of the scope it went to, by the rules of section 15. Settling is done account by account and reads `put` where section 15 reads `prune_weight`. A pull lowers `put` and `settle_base` alike. While no other seat has written to a record, the `put` of the seat that made it is the entry itself.
+- **A fade call** is made account by account. Steps 3 to 7 of section 15 are applied to each account the calling seat has for the element, and what each step takes is taken from the record of that account's scope. Each scope gets back exactly what this seat's attention put there during the window. Nothing another seat put there is touched.
+- `resolved`, `superseded` and `pruned` belong to the element: a commitment resolved in one view is resolved in all.
+- An idle pass has the view of the session that begins it. `mem idle run` and stage D have no view.
+- A regret (section 16) moves `H` as before. The seat's own part of the entry to the pruning node is set so that the effective `prune_weight` in that view is `F_WORK × H`.
+- An element's text is written where the element lives. A session changes no record of a scope it does not load, none of a scope that does not see the element, and nothing in a scope it holds `read`.
+
+### 31.7 Near siblings
+
+A scope that has earned little can lean on scopes like it, the way an element leans on a situation that is partly present.
+
+- A **sibling** of a named plain scope `s` is a plain scope that shares a parent with it and is not loaded. Its **presence** is the calibrated nearness (section 6.3) of the two `about` vectors, where that is at least `NEAR_CALL`; otherwise the sibling lends nothing. At most the `SCOPE_K` nearest siblings of each named scope lend, the lower name first where two are equally near.
+- A sibling `t` lends the records that would be loaded if `t` were named in place of `s`: its own, and those of every combined scope that has `t` as a member and whose other members are loaded.
+- It lends the entries to triggers, situations and other elements, each multiplied by its presence. It lends no strength and nothing toward the pruning node: it says where an element belongs, not how much the element is worth here.
+- What is lent is read at each point from the sibling's records as they stand. It is never copied. The scope's own records are written on top of it, so nothing jumps when the scope first earns something of its own.
+- A call that is full only through lent weight is not a full call for the charge: its `c` is the largest presence among the siblings that lent to it.
+- With no meaning component, or an empty `about`, nothing is lent.
+
+### 31.8 Sharing what is earned
+
+A seat is a mix of the scopes it loads, and seldom an even one. One who administers desktops and also keeps a budget draws on desktop knowledge all day; a bookkeeper who happens to work at a desktop draws on it now and then. What each learns about a desktop element is worth more to the desktop scope the more of their attention that scope has drawn. The measure is the attention itself.
+
+- For each scope it loads, a seat keeps `drawn`: the sum of the shares `s` of the measured occasions, in this seat, of elements that live in that scope. It is added to at step 4 of a round close, with `s_mean`, from all the attention of the occasion, cancelled or not. A fade call leaves it as it would have been.
+- The **sharers** of an element, for a session, are the loaded scopes that see it and that the session holds `weights` or `full`: those with the element's scope in their closure. The seat is always one of them. The element's own scope is one unless it is held `read`.
+- The **share** of a sharer other than the seat is its `drawn` divided by the sum of `drawn` over every scope the seat loads. The seat's share is what is left of 1. While that sum is 0, the sharers have equal shares.
+- Shares are read as they stand when the change is made.
+
+What follows from this:
+
+- An element that lives in the seat has one sharer. All it earns stays there.
+- The share of a loaded scope that cannot see the element, or that is held `read`, stays with the seat. That part of the experience belongs to the place where the scopes meet.
+- A seat that draws mostly on its own elements moves the wider scopes little. A project that works from what it wrote itself barely touches the root or `global`.
+- A scope learns from one seat alone, as the weight is earned. It needs no second seat to agree and no later pass.
+- No share is a number that was set. Each is a count of attention already measured (principle 6).
+
+**An example.** `role/desktop`, `role/budget` and `role/books` are children of the root. The administrator sits in `role/budget+role/desktop` and the bookkeeper in `role/books+role/desktop`. Element E lives in `role/desktop`. Nothing lives in the root.
+
+| Seat | `drawn` by `role/desktop` | by its other role | by the seat itself | Share of `role/desktop` |
+|---|---|---|---|---|
+| Administrator | 14.0 | 4.0 | 2.0 | 0.7 |
+| Bookkeeper | 2.0 | 17.0 | 1.0 | 0.1 |
+
+Each attends E, and at the round close each has `g = 0.40` to add to E's strength.
+
+| Seat | To the record of `role/desktop` | Kept in the seat's record |
+|---|---|---|
+| Administrator | 0.28 | 0.12 |
+| Bookkeeper | 0.04 | 0.36 |
+
+The record of `role/desktop` has gained 0.32. The administrator now reads 0.44 more than before: its own 0.40 whole, and 0.04 the bookkeeper put in the scope they share. The bookkeeper reads 0.68 more. A third seat that loads `role/desktop` and has never met E reads 0.32 more. Had the administrator attended an element of `role/budget`, that scope would have taken 0.2 of the gain and the seat kept 0.8.
+
+If the administrator then fades E, its two accounts give back 0.28 to `role/desktop` and 0.12 to its own record. The bookkeeper's 0.04 stays where it is.
+
+### 31.9 Pruning across views
+
+- In work or out of work is decided in each view from its effective `prune_weight`. It is reversible and deletes nothing.
+- Stage D reads, for each element, the least effective `prune_weight` among the views seated in the element's own scope and in every scope that has a record for it. The last three rows of section 16, and `checked_weight`, read that value. An element loses nothing while any view holds it below the line: rarity in one place is no ground to forget.
+- The neighbours of an element, for `uq`, are counted among the elements visible wherever the element is: those whose scope is in the closure of its own.
+- A trace is called and offered as a slow return in any view that sees it.
+
+### 31.10 Interfaces
+
+| Where | What is added |
+|---|---|
+| `write` | `scope`, `shadows` |
+| `revise` | `scope` |
+| `look`, `list`, `search` | `all` |
+| `scope`, for the model and the user | With no argument: the stack, the seat, the mode each loaded scope is held in, and the scopes of the store with their parents, `mode` and `about`. `use` with names: the session's stack from its next prompt. The model names no mode: each scope takes the mode the project's stack gives it, or else its own. The model is told to change its stack only when the user says to |
+| `scope`, for the user | `add` with a name, `about`, parents and a mode; `about` with a name and a new line; `mode` with a name and a mode; `default` with entries: the project's default stack. An entry may carry a mode wherever the user gives one |
+| `store`, for the model and the user | With no argument: which store the project uses. For the user: `use` with a name or a path, `shared`, and `join` (section 31.2). The model is told to change it only when the user says to |
+| The project's configuration | `stack`, `write_scope`, `stack_by_agent` |
+| The environment | `MEM_SCOPES` |
+| Errors | `unknown_scope`, `out_of_scope`, `scope_mode` |
+| Records (section 21) | The session record keeps the stack and the seat. Every occasion, command and exposure record keeps the seat it was made in |
+| Export and import | Scopes, and one line per record of an element in a scope |
+| `stats` | The counts of section 30.3 for each scope |
+
+**Migration.** The schema version rises by one. The scope `root` is made. Every element takes `scope = root`. Each element's row, averages and view fields become its record in the root, and the store-wide `s_mean`, `s_count`, rating window and rating counts become those of the view seated in the root. A session with no stack sits in the root. A store in which no other scope is ever made behaves, bit for bit, as it did.
+
+### 31.11 What this changes in sections 1 to 30
+
+| Section | Change |
+|---|---|
+| 3 | Scope, combined scope, closure, seat, view, record and effective value join the words |
+| 5.2, 5.3 | The fields are split as section 31.4 says. "The row" of an element is its effective row in a view |
+| 5.7 | `s_mean`, `s_count`, `drawn`, the rating window and the rating counts are kept by seat |
+| 8, 9 | Calls, rings and order read effective values; only visible elements take part; one order key is added |
+| 12 to 17 | Fields of the view are written in the seat's record. Every change to a row is shared among the loaded scopes that see the element. The tracked quantities of section 15 are kept by the seat, one account for each scope it wrote to |
+| 16, 17 | Stage D reads the least effective `prune_weight` over views |
+| 22.1, rule 8 | Weights belong to the scopes of the store. A session reads the sum of those it loads and shares what it earns among them |
+| 28 | "A hook input from a sub-agent is ignored" stays. A sub-agent with a seat of its own is the next step and is not in this version |
+| 30.4 | Projects are scopes of the shared store by default, and a project can be given an alternate store (section 31.2) |
+
+### 31.12 Never, chosen, decided, limits
+
+**Added to section 23.**
+
+21. **A store with no scope but the root differs from a store before scopes.** Every stored value and every output is bit for bit the same.
+22. **A session changes a record of a scope it does not load, or of a scope that does not see the element.**
+23. **The parts of a change do not sum to it.** For every change to an entry, the amounts written to the sharers sum to the change within a relative difference of 1e-12, and the view that made it reads all of it.
+24. **A fade call takes from a scope anything but what the calling seat put there.** What a call takes from each record is the window of the caller's own account for that scope. Two runs that differ only in what other seats added to the same records take the same amounts.
+25. **Stage D deletes a field of an element that some view holds below the line.**
+26. **A scope refuses anything but a command of the memory's own.** The only refusals are of a command that names an element outside the view, and of one the session's mode in a scope does not cover. No hook fails, and no action of the model's is blocked, on account of a scope or a mode.
+27. **What a sibling lends is stored.** Lent weight is in no record and no average, and a change in the sibling shows at the next point.
+28. **Anything crosses from one store to another.** No operation opens a second store, and nothing read from one store is written to another, except `mem store join`, `import` and `export`, each run by the user.
+29. **A session changes anything in a scope it holds `read`.** After any operation of the session, every record and every element of that scope is as it was.
+30. **A mode changes what a session is offered.** Two sessions in the same seat that hold a scope in different modes are offered the same elements, in the same order, from the same store.
+
+**Added to section 24.**
+
+| Name | Default | Valid | What it decides |
+|---|---|---|---|
+| `SCOPE_NAME_MAX` | 64 characters | 1 or more | The longest name of a scope |
+| `STACK_MAX` | 4 | 1 or more | How many scopes a session may name |
+| `SCOPE_K` | 3 | 0 or more | How many near siblings of a named scope lend to it. 0 turns lending off |
+| Large-store target with scopes | A seat whose closure holds 8 scopes, with 3 siblings lending | fixed | The target of section 24 is to hold at this size. To be measured |
+
+**Decided here, and open to change.**
+
+| # | Point | Decision | The other way |
+|---|---|---|---|
+| 1 | One store or a store for each project | Settled: the shared store by default, with each project a scope of it, so that a role or identity keeps what it learned across projects; and an alternate store for a project whose data has to be kept apart | Attach the shared store beside a project's own, so that a project kept apart could still read a role or identity. It costs a second set of ids, two stores read at every point and sharing across files, and it would let data cross the line the alternate store is there to draw |
+| 2 | Where experience lands | Settled: each change in weight is shared among the loaded scopes that see the element, and the seat keeps the rest (section 31.8) | All of it in the seat, with the idle pass moving down what at least two seats agree on. What is true only where two scopes meet would stay whole. A scope would learn nothing from one seat alone, and every seat that agreed would count the same |
+| 3 | How the shares are weighted | By `drawn`: the part of the seat's measured attention that each scope's elements have taken, over all time; equal while nothing is measured | Equal always: a seat that seldom uses a scope would move it as much, for each unit of attention, as one that lives in it. Or over a recent window, which follows a seat whose work shifts and needs a length to be chosen. Or turn by turn, from how near the turn's context is in meaning to each scope's `about`, which needs the meaning component and an `about` on every scope |
+| 4 | A fade call and inherited weight | It takes back only what this view's attention added | Let a narrower view write a negative difference against a wider scope's weight. The tool would then be more than an undo (principle 6) |
+| 5 | What a sibling lends | Entries to triggers, situations and elements, by presence, read live | Strength and the pruning weight as well; or coordinates learned for each scope from which weights are rebuilt. The second gives more transfer and needs far more scopes than an installation has to learn from, and it cannot say why an element was offered |
+| 6 | Where a new element goes | Settled: the narrowest scope, the seat, unless the project names a write scope | The project's scope always. Other roles in the project would see it at once, and so would what one role should not hand to another |
+| 7 | `s_mean` and the rating window | By seat | Store-wide, as before |
+| 8 | Situations | Store-wide landmarks; only the weights to them are by scope | A set for each scope. Fewer vectors compared, and the same circumstance met in two scopes would be two landmarks |
+| 9 | What a session may change in a scope | Settled: three modes on the session's hold of each scope, `read`, `weights` and `full`, taken from the stack entry or else from the scope. An arrangement, not a lock | Grants by identity, with the store refusing by who asks. It needs identities the program can check, which it has none of, and it belongs to the systems that guard the files (principle 4) |
+
+**Limits.**
+
+- What is true only where two scopes meet is kept apart only in the part the seat keeps. A seat with no elements of its own, in a project whose elements have drawn nothing, keeps nothing apart: all it earns on a role's elements goes to the role, unless it holds the role `read`.
+- Two seats that disagree about an element both move the record of the scope they share. That record holds the net of the two, and each seat's own verdict survives in what it kept.
+- `drawn` is counted over all time. A seat whose work shifts is followed only as new attention outweighs old.
+- The first changes of a new seat are shared equally, and the shares swing while little has been measured.
+- What a sibling lends and what the scope later earns for itself are both counted.
+- A fade call cannot lower what other seats put in a shared scope. A seat's charges do reach that scope, by the seat's share.
+- A commitment that lives in a scope held in less than `full` cannot be resolved from there.
+- A scope held `read` by everyone who loads it learns nothing. Its weights stay as they were written, and each reader's own record carries what that reader has learned of it.
+- A mode keeps out mistakes, not intent. A session can still shadow an element of a scope it holds `read`, and can let it fall out of work in its own view.
+- A view's `s_mean` starts at 0, so a new seat charges nothing until it has measured something.
+- Each loaded scope adds one read for each element compared, and each change writes one record for each sharer. The cost at the large-store target has not been measured.
+
+**Not in this version.** Removing or renaming a scope. A second store attached beside the first. Coordinates learned for scopes. Moving to a shared scope what several seats hold alike in their own records. A seat for a sub-agent. Modes granted by identity. Moving an element's text between scopes without a command that says so.
+
+## 32. Growing from experience
+
+**Status: proposed** (section 31).
+
+The memory has held what the model chose to write down. An active mind also goes back over what happened to it, most of all over what cost it effort or went badly, and keeps the lesson. This section brings the stretches of work most worth a second look back to the model in the idle pass, and gives what it writes from them a start that comes from the effort the work itself took. The program still holds no model (section 17): it chooses what to bring back by plain code from what it has already measured, and the model decides what, if anything, the lesson is.
+
+### 32.1 Episodes
+
+An **episode** is a closed turn that carries at least one mark. A mark is a fact the store already has, or that the harness reports. None is a judgement of the work.
+
+| Mark | Holds when |
+|---|---|
+| `effort` | The turn was measured and its total thinking was above `t_mean`, the running mean of the total thinking of the measured turns of its seat as it stood before this turn. The ratio is kept |
+| `rated` | Its round closed with a rating of better or worse. The rating and `e` are kept |
+| `cut_in` | The turn was closed by the opening of the session's next turn on a new input, not by the model stopping and not by a `T_CALLS` cut: the user spoke before the model had finished |
+| `failed_then_done` | An action of the turn was reported as failed, and a later action of the same tool in the same round was not. `acted` carries `failed` where the harness reports it |
+| `faded` | A fade call was made in the turn |
+
+- `t_mean` and its count are kept by seat, beside `s_mean`.
+- A mark changes no weight. It can only lead to a review, as time does (section 17).
+- A turn keeps two more fields: `reviewed`, the pass that showed it, and `spent` (section 32.3).
+
+### 32.2 Stage E of the idle pass
+
+Stage E comes after stage B and takes up to 1/4 of the places left, rounded down. It draws from the episodes of the pass's seat that have not been reviewed. First that differs decides:
+
+1. Rated worse, the larger `e` first.
+2. `cut_in`.
+3. `failed_then_done`.
+4. `faded`.
+5. The larger ratio of `effort`.
+6. Rated better, the larger `e` first.
+7. The later turn.
+
+`mem idle next` prints an episode in a `review` frame from the turn's record: its input text; its actions in order, each cut to `LINE_MAX` characters; every element that had an occasion in it, with the response given and its share; its marks; and the rating of its round. Each element printed gets an occasion of source `idle`, as in any review.
+
+In the review the model may write elements, revise elements that were in the episode, or do neither. `write` takes the turn among its `sources[]` (written `t` and the turn number). An episode shown is reviewed, whatever was done with it.
+
+Who runs the pass is as section 17 says. The package carries a command for the packaged harness that runs it headless with the memory's tools; it is not set as `idle_command` until the user sets it, because it spends the user's own model use at the end of each session.
+
+### 32.3 What a lesson starts with
+
+Thinking in a step that operated on no element was spent on the task (section 11) and has belonged to nothing. When an element is written from an episode, that thinking was spent on what the element now records.
+
+At the end of the pass, for each episode reviewed in it that is not `spent` and from which at least one element was written:
+
+1. `free` is the turn's total thinking less all that was attributed to elements, cancelled or not. `T` is the turn's total.
+2. `g = (free / T) × (1 + e)`, with the `e` of the turn's round, or 0 if that round has not closed or was not rated. It is divided equally among the elements written from the episode in this review.
+3. Each part is applied as section 14, step 3, in the pass's seat, shared as section 31.8 says: to strength, to the entry toward the pruning node, and among the nodes of the episode turn's final context in proportion to their presence. Where that context holds no situation, section 7.4 is applied to it now, from the turn's stored input text and actions.
+4. Each part enters the moving averages as any gain does, so a fade call on the element can take it back.
+5. Where the round was rated, each element takes one count of valence from it (section 14, step 6).
+6. The turn is `spent`. Its free thinking is given once.
+
+A lesson therefore begins tied to the circumstances it was learned in, by the amount of thought those circumstances took, and more strongly the more its outcome surprised. No number in this is assigned: each is a measurement already made. The thinking of the review itself is attributed as in any review.
+
+### 32.4 Merging
+
+`mem merge KEEP DROP`, with any field of `revise`, for the model and the user.
+
+- Both are visible, of the same kind, and `KEEP` is visible wherever `DROP` is: the scope of `KEEP` is in the closure of the scope of `DROP`. The session holds the scopes of both `full`. The records of `DROP` in other scopes are moved as part of the change to the element.
+- `KEEP` is revised with the fields given. `DROP` becomes `superseded`, with `merged_into` naming `KEEP`. An id of `DROP` given in any later command is taken as `KEEP`.
+- In each scope that has a record for `DROP`: every entry to a trigger, a situation or another element is added to the same entry of `KEEP`'s record there; strength is added to strength; the entry toward the pruning node becomes the lesser of the two. Entries of either to the other are dropped. The accounts and view fields kept for `DROP` are dropped with it.
+- A weight another element holds to `DROP` counts from then on as a weight to `KEEP`.
+- The merge is an action. The attention of the step that makes it is attributed to `KEEP`.
+
+### 32.5 The same lesson in two scopes
+
+Two elements in scopes that do not see each other may say the same thing. Each was learned separately.
+
+- The pair set of section 5.9 also takes pairs of live elements whose scopes are not in each other's closure, where their nearness is at least `NEAR_ALIKE` and the two scopes have a **meeting scope**: the narrowest scope other than the root that is in the closure of both. With no meeting scope there is no pair: two projects whose only common ground is the root share nothing unasked.
+- Such a pair can be drawn in a pass whose view sees one of the two and loads the meeting scope. Both are printed, the unseen one marked with its scope. The unseen one gets no occasion and no weight: it is exposure.
+- The review may write one element in the meeting scope with the seen one among its sources, or merge the seen one into an element already there. The unseen one is left to a pass of its own view, which will draw the pair it now makes with the new element.
+
+### 32.6 What this changes in sections 1 to 30
+
+| Section | Change |
+|---|---|
+| 5.2 | `merged_into`. A source may be a turn |
+| 5.3 | "Changing one element never writes to another's row" has one exception: a merge |
+| 5.8 | A turn keeps its marks, `reviewed` and `spent`. `t_mean` and its count are kept by seat |
+| 17 | Stage E, between B and C |
+| 23, rule 3 | Two more ways a relationship vector changes: a merge, and the start of a lesson. Both follow from attention that was measured |
+| 30.3 | `merge`. `acted` takes `failed`. `write` takes a turn as a source |
+
+**Added to section 23.**
+
+31. **A turn's free thinking is given twice.** A `spent` turn gives nothing more, and the parts given from one episode sum to no more than `(free / T) × (1 + e)`.
+32. **A mark changes a weight.** Two runs that differ only in the marks of their turns leave the same weights until an episode is reviewed.
+33. **A merge loses attention.** After a merge, `KEEP`'s strength in each scope is the sum of the two, and every entry of `DROP` to a node other than `KEEP` is in `KEEP`'s record.
+
+**Limits.**
+
+- Thinking spent on a task is not all about the lesson later drawn from it. A lesson takes the whole of what no element took.
+- An episode is seen through the turn's record: its input, its actions and its elements. The model's replies are not stored and are not shown.
+- A merge drops the window of the element merged away. A fade call can no longer take back what attention added to it.
+- Nothing is learned from an episode until a pass reviews it. With no driver for the idle pass, stage E does nothing.
+
+## 33. Seeing what the memory does
+
+**Status: proposed** (section 31).
+
+### 33.1 Why an element was offered, or was not
+
+`mem why ID`, for the model and the user, with an optional turn number. It answers for the latest point of the session's open turn, or for the turn named. It prints one frame of kind `why`:
+
+- **Where it stands in this view:** its scope; in work or out of it, with the effective `prune_weight` and the line; a rest, a lease or a shadow in force; whether it is visible at all.
+- **The call:** the ring and the way; whether one of its own triggers fired; and each term of `rel`: the node, its presence, the effective weight, and under it the amount each scope's record gave, with what each sibling lent and that sibling's presence. Then `near` and `c`.
+- **Its place:** where it stood in its ring, and the first key of section 9.2 on which it came behind the element before it.
+- **If it was not offered:** the first condition of section 9.1 that failed, or that the allowance ended before it, or that a ring nearer than its own had something to offer.
+
+For a past turn the ring, the way, `c`, `rel`, `near` and the context come from the occasion record. The split by scope is read as the records stand now, and the frame says so.
+
+`why` is exposure. It opens no occasion, the element it names is not `fetched`, and no thinking is attributed through it.
+
+### 33.2 Whether anything is being measured
+
+Nothing is learned in a turn that is unmeasured (section 11), and a turn can be measured and still credit no element. Both are silent.
+
+- `stats` gives, for each seat and over its last `HEALTH_WIN` closed turns: how many were measured, and by which method; how many were unmeasured; and how many were measured, offered at least one element, and credited none.
+- `health` adds a warning line, and does not fail, when more than `UNMEASURED_WARN` of those turns were unmeasured, or when every measured turn that offered something credited nothing. The line names the seat and says that attention is not reaching the memory there.
+- The methods are those of section 11. With `attention_method: auto` a harness that records no thinking is measured by `step_tokens`, and `stats` shows which method each seat's rounds used.
+
+| Name | Default | Valid | What it decides |
+|---|---|---|---|
+| `HEALTH_WIN` | 100 turns | 1 or more | How far back `stats` and `health` look |
+| `UNMEASURED_WARN` | 0.5 | 0 to 1 | The share of unmeasured turns that brings the warning |
+
+### 33.3 What is to be shown with a real model
+
+Section 27 asks for the same model on the same tasks with no memory, with flat files, and with the system. That comparison has not been run. Scopes and episodes add cases to it. Each is reported by whether the behaviour predicted appears and what governs it, not by how long anything took.
+
+| Case | What is compared | The behaviour predicted |
+|---|---|---|
+| Two roles in one project | One memory for both, against a seat for each | With a seat for each, what one role sets aside goes on being offered to the other; and what both attend comes to both |
+| A role in a second project | A role that worked in one project starts another, with its scope and without | With its scope, the role's own procedures are offered in the second project at the first matching turn; the first project's facts are not |
+| A combination | A role in two projects, where one procedure is right in the first and wrong in the second | The procedure stays ahead in the first project and falls behind the better choice in the second, by what each seat kept for itself. The role's record holds the net of both. If what reaches the role swamps the difference, that is a fault of the sharing rule and is reported as such |
+| One who lives in a scope and one who passes through | Two seats that load the same scope, one drawing most of its attention from it and one little, each attending the same element of it | The scope's record moves by most of what the first earns and by little of what the second earns. A third seat that loads the scope is offered the element as the first has shaped it |
+| A scope held to be read | A role attached to a new project in `read`, against the same role in `weights`; and a policy scope many seats load and skim | In `read` the role's record is unchanged by the project's work and another project's seat reads the role as before. The policy stays in work for a seat that has never met it, however many readers have let it fall in their own views |
+| A new role beside a near one | A role with an `about` close to an existing role's, with lending on and with `SCOPE_K = 0` | With lending, the new role is offered what the near role has earned, at a lower call strength, from its first turn |
+| Episodes | The same run of tasks, one of which goes wrong and is corrected, with stage E on and off | With stage E, a later task in like circumstances is offered a lesson the model never chose to write during the work |
+| An instruction read at the start | A rule to open the playbook for a kind of task, kept in a policy file the model reads when the session begins, against the same rule as a procedure with a trigger for that kind of task and a `check` on the playbook path. Several fresh sessions of each | From the policy file the model reads the rule and opens no playbook until corrected. As a procedure it is offered at the task and the playbook is opened, in each fresh session, and `complied` records it. Seen informally in a live project in December 2026; not yet measured |
+| A procedure that works | The same procedure over many rounds in which it is followed each time | Its share of thinking, taken from its showing to its answer, stays near a typical act and it stays in work. If it is answered at once and its share falls, it is charged, leaves work and the lapse returns: that would be a fault of the measure, to be reported as such |

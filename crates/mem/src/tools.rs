@@ -123,7 +123,7 @@ pub fn describe(op: Operation) -> Option<(&'static str, Value)> {
                     "response": {
                         "type": "string",
                         "enum": ["note", "used", "later", "resolve", "followed", "adapted", "declined", "not_applicable"],
-                        "description": "Fact or caution: note, used. Commitment: resolve. Procedure or caution: followed, adapted, declined. Any: later, not_applicable. An element answered declined or not_applicable stays away while the same work goes on.",
+                        "description": "Fact or caution: note, used. Commitment: resolve. Procedure or caution: followed, adapted, declined. Any: later, not_applicable. An element answered declined or not_applicable stays away for the next few turns.",
                     },
                     "note": text("A word on why, kept with the answer."),
                     "rounds": { "type": "integer", "minimum": 1, "description": "With later: bring it back after this many rounds." },

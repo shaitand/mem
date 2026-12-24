@@ -1239,3 +1239,162 @@ fn r17_attention_3_in_a_review_thinking_from_the_showing_to_the_answer_belongs_t
         "the step after the answer is not the element's"
     );
 }
+
+#[test]
+fn r22_1_9_a_stopped_process_does_not_end_a_session_and_silence_does() {
+    let mut world = World::new();
+    world.config.n_round = 3;
+    let engine = Engine::new(&world.store, world.env());
+    let open = |wall: u64| {
+        engine
+            .open_turn(
+                &session(),
+                &OpenTurn {
+                    input_text: INPUT.into(),
+                    wall: WallMs(wall),
+                    ..OpenTurn::default()
+                },
+            )
+            .unwrap()
+    };
+    let row = || world.begin().session(&session()).unwrap().unwrap();
+
+    // The process stops after each turn. The turn closes; the round stays.
+    open(1);
+    assert!(engine.end_session(&session()).unwrap().is_none());
+    let first = row();
+    assert!(!first.ended && first.open_turn.is_none());
+    let round = first.open_round.expect("the round stays open");
+    open(2);
+    assert_eq!(row().open_round, Some(round));
+    engine.end_session(&session()).unwrap();
+
+    // The third turn completes the same round, so the rating is asked for,
+    // and it can still be given after the process has stopped again.
+    let third = open(3);
+    let point = engine.prompt_point(third.turn).unwrap();
+    assert!(point.frames.iter().any(|frame| frame.contains("mem rate")));
+    engine.end_session(&session()).unwrap();
+    let before = wide(&world).rounds_closed;
+    let rated = engine.rate(&session(), Rating::Better).unwrap();
+    assert_eq!(rated.map(|round| round.rating), Some(Some(Rating::Better)));
+    assert_eq!(wide(&world).rounds_closed, before + 1);
+
+    // A new round opens, the process stops, and the session goes silent.
+    // One moment short of `STALE_AFTER` nothing happens; at it, the session
+    // is ended and its round closes with no rating.
+    open(10);
+    engine.end_session(&session()).unwrap();
+    let stale = world.config.stale_after;
+    assert!(
+        engine
+            .close_abandoned(WallMs(10 + stale - 1))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(wide(&world).rounds_closed, before + 1);
+    assert!(!row().ended);
+    engine.close_abandoned(WallMs(10 + stale)).unwrap();
+    assert_eq!(wide(&world).rounds_closed, before + 2);
+    let last = row();
+    assert!(last.ended && last.open_round.is_none());
+
+    // A later request under the same id opens a new round.
+    open(20 + stale);
+    assert!(!row().ended && row().open_round.is_some());
+}
+
+#[test]
+fn r12_a_long_run_cut_into_turns_does_not_use_up_a_rest() {
+    let mut world = world();
+    world.config.t_calls = 1;
+    let a = world.element(ElementKind::Fact, "alpha fact", &PUBLISH);
+    world.age();
+    let engine = engine(&world);
+    let (_, offered) = open(&engine, INPUT);
+    assert_eq!(offered, vec![a.node]);
+    engine
+        .respond(
+            &session(),
+            a.id,
+            &response(Response::NotApplicable, None),
+            &CallRef::reply(1),
+        )
+        .unwrap();
+    let until = || {
+        world
+            .begin()
+            .rest(a.node, &session())
+            .unwrap()
+            .map(|rest| rest.rest_until)
+    };
+    let count = || {
+        world
+            .begin()
+            .session(&session())
+            .unwrap()
+            .unwrap()
+            .turn_count
+    };
+    let left = until().unwrap() - count();
+    // Three actions: the second and the third each cut the turn.
+    for _ in 0..3 {
+        engine
+            .act(&session(), "Bash", &[], &CallRef::reply(1))
+            .unwrap();
+    }
+    assert_eq!(count(), 3);
+    assert_eq!(until().unwrap() - count(), left, "the cuts took nothing");
+}
+
+#[test]
+fn r14_a_rating_asked_for_is_taken_while_the_same_input_goes_on() {
+    let world = world();
+    let engine = engine(&world);
+    let open = |input_id: &str| {
+        let opened = engine
+            .open_turn(
+                &session(),
+                &OpenTurn {
+                    input_text: INPUT.into(),
+                    input_id: Some(input_id.into()),
+                    ..OpenTurn::default()
+                },
+            )
+            .unwrap();
+        let asked = engine
+            .prompt_point(opened.turn)
+            .unwrap()
+            .frames
+            .iter()
+            .any(|frame| frame.contains("mem rate"));
+        (opened, asked)
+    };
+    // The round is complete with its first turn, and the rating is asked.
+    let (_, asked) = open("a");
+    assert!(asked);
+    // The harness opens two more turns under the same input before the
+    // model answers. The round is not closed under it, it is asked again,
+    // and the answer is taken.
+    let before = wide(&world).rounds_closed;
+    for _ in 0..2 {
+        let (opened, asked) = open("a");
+        assert!(opened.round_closed_before.is_none());
+        assert!(asked);
+    }
+    assert_eq!(wide(&world).rounds_closed, before);
+    assert!(engine.rate(&session(), Rating::Better).unwrap().is_none());
+    let closed = engine.close_turn(&session(), BTreeMap::new()).unwrap();
+    assert_eq!(
+        closed.round.map(|round| round.rating),
+        Some(Some(Rating::Better))
+    );
+    // Left unanswered, the round closes unrated when a new input opens.
+    let (_, asked) = open("b");
+    assert!(asked);
+    let (opened, _) = open("c");
+    assert_eq!(
+        opened.round_closed_before.map(|round| round.rating),
+        Some(None)
+    );
+}

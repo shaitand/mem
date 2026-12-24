@@ -137,18 +137,33 @@ impl Client {
         // A store process that is exiting closes its pipe before it lets go
         // of the store. One started in that gap finds the store held and
         // exits, so while nothing answers one is started again now and then;
-        // a start that finds the store held costs nothing.
+        // a start that finds the store held costs little. Each wait before
+        // the next start is twice the last: a store process that is slow
+        // to come up on a loaded machine is given the time, not company.
         const START_AGAIN: Duration = Duration::from_millis(400);
+        const START_AGAIN_MOST: Duration = Duration::from_millis(6_400);
+        let mut again = START_AGAIN;
         let mut started: Option<Instant> = None;
         loop {
             match Client::greet(home, wait, budget) {
                 Ok(Some(client)) => return Ok(client),
                 // Another version answered and was asked to exit.
-                Ok(None) => started = None,
+                Ok(None) => {
+                    started = None;
+                    again = START_AGAIN;
+                }
                 Err(_) if Instant::now() < until => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("no store process answered in time ({error})"),
+                    ));
+                }
             }
-            if started.is_none_or(|at| at.elapsed() >= START_AGAIN) {
+            if started.is_none_or(|at| at.elapsed() >= again) {
+                if started.is_some() {
+                    again = (again * 2).min(START_AGAIN_MOST);
+                }
                 std::fs::create_dir_all(&home.folder)?;
                 start_store_process(&home.folder)?;
                 started = Some(Instant::now());

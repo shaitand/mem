@@ -70,6 +70,9 @@ pub struct OpenTurn {
     pub wall: WallMs,
     /// The session's working folder.
     pub working_folder: Option<String>,
+    /// Whether the turn is opened by a `T_CALLS` cut: the same input goes
+    /// on.
+    pub cut: bool,
 }
 
 /// What opening a turn did.
@@ -210,15 +213,18 @@ impl<'a> Engine<'a> {
 
     /// Closes every turn its session abandoned: open, with no request from
     /// its session for `STALE_AFTER` of wall time (section 22.1, rule 9).
-    /// Gives the turns closed.
+    /// Every session silent that long is then ended: its open round closes
+    /// with the rating missing. Gives the turns closed.
     pub fn close_abandoned(&self, wall: WallMs) -> MemResult<Vec<TurnNo>> {
+        let stale_after = self.env.config.stale_after;
+        let silent = |last: WallMs| wall.0.saturating_sub(last.0) >= stale_after;
         let stale: Vec<TurnNo> = self.read(|txn| {
             let mut stale = Vec::new();
             for turn in txn.open_turns()? {
                 let last = txn
                     .session(&turn.session)?
-                    .map_or(0, |session| session.last_request.0);
-                if wall.0.saturating_sub(last) >= self.env.config.stale_after {
+                    .map_or(WallMs(0), |session| session.last_request);
+                if silent(last) {
                     stale.push(turn.number);
                 }
             }
@@ -226,6 +232,17 @@ impl<'a> Engine<'a> {
         })?;
         for turn in &stale {
             self.close_turn_number(*turn, true, BTreeMap::new())?;
+        }
+        let gone: Vec<SessionId> = self.read(|txn| {
+            Ok(txn
+                .sessions()?
+                .into_iter()
+                .filter(|row| !row.ended && row.open_round.is_some() && silent(row.last_request))
+                .map(|row| row.id)
+                .collect())
+        })?;
+        for session in &gone {
+            self.finish_session(session)?;
         }
         Ok(stale)
     }
@@ -239,16 +256,34 @@ impl<'a> Engine<'a> {
         let config = self.env.config;
         let mut opened = Opened::default();
         let before = self.read(|txn| Ok(txn.session(session)?))?;
+        // The same input goes on when a long run is cut, and when the
+        // harness opens a turn under the id of the input before: a
+        // notice of its own, or a message sent while the model works.
+        let last_turn = before.as_ref().and_then(|row| row.last_turn);
+        let same_input = input.cut
+            || match (&input.input_id, last_turn) {
+                (Some(id), Some(last)) => self.read(|txn| {
+                    Ok(txn
+                        .turn(last)?
+                        .is_some_and(|turn| turn.input_id.as_ref() == Some(id)))
+                })?,
+                _ => false,
+            };
         if let Some(open) = before.as_ref().and_then(|row| row.open_turn) {
             let closed = self.close_turn_number(open, false, BTreeMap::new())?;
             opened.closed_before = Some(closed.turn);
             opened.round_closed_before = closed.round;
         }
-        // A complete round still open was not rated: it closes now.
+        // A complete round still open was not rated: it closes now, unless
+        // the same input goes on. The rating was asked for "before you
+        // finish", and the work on that input is not finished.
         let unrated = self.read(|txn| {
             let Some(row) = txn.session(session)? else {
                 return Ok(None);
             };
+            if same_input {
+                return Ok(None);
+            }
             let Some(round) = row.open_round else {
                 return Ok(None);
             };
@@ -318,9 +353,14 @@ impl<'a> Engine<'a> {
                     txn.put_element_node(&node)?;
                 }
             }
-            // Rests that have run out end.
-            for rest in txn.rests_of_session(session)? {
-                if row.turn_count >= rest.rest_until {
+            // A rest is counted in inputs. A turn on the input the session
+            // already had puts every rest forward by one; on a new input,
+            // the rests that have run out end.
+            for mut rest in txn.rests_of_session(session)? {
+                if same_input {
+                    rest.rest_until = rest.rest_until.saturating_add(1);
+                    txn.put_rest(&rest)?;
+                } else if row.turn_count >= rest.rest_until {
                     txn.delete_rest(rest.node, session)?;
                 }
             }
@@ -423,6 +463,7 @@ impl<'a> Engine<'a> {
                     .map(|row| row.last_request)
                     .unwrap_or_default(),
                 working_folder: None,
+                cut: true,
             };
             let segment = turn.segment.saturating_add(1);
             let opened = self.open_turn(session, &cut)?;
@@ -797,16 +838,26 @@ impl<'a> Engine<'a> {
         self.close_turn_number(turn.number, false, file_checks)
     }
 
-    /// Ends a session: its open turn is closed; its open round closes with
-    /// no rating; its rests end (sections 12 and 14).
+    /// The harness says the session's process has stopped: its open turn is
+    /// closed, and nothing else. This is not the end of the session. A
+    /// harness stops the process whenever the user pauses and takes the same
+    /// session up again under the same id, so its round stays open and its
+    /// rests stay in force. A session ends when it has made no request for
+    /// `STALE_AFTER` (section 22.1, rule 9).
     pub fn end_session(&self, session: &SessionId) -> MemResult<Option<RoundOutcome>> {
         let Some(row) = self.read(|txn| Ok(txn.session(session)?))? else {
             return Ok(None);
         };
-        let mut round_closed = None;
-        if let Some(open) = row.open_turn {
-            round_closed = self.close_turn_number(open, false, BTreeMap::new())?.round;
+        match row.open_turn {
+            Some(open) => Ok(self.close_turn_number(open, false, BTreeMap::new())?.round),
+            None => Ok(None),
         }
+    }
+
+    /// Ends a session that has gone silent: its open round closes with no
+    /// rating, and a later request under its id opens a new round.
+    fn finish_session(&self, session: &SessionId) -> MemResult<Option<RoundOutcome>> {
+        let mut round_closed = None;
         let still_open =
             self.read(|txn| Ok(txn.session(session)?.and_then(|row| row.open_round)))?;
         if let Some(round) = still_open {
@@ -816,9 +867,6 @@ impl<'a> Engine<'a> {
             }
         }
         self.run(|txn, _| {
-            for rest in txn.rests_of_session(session)? {
-                txn.delete_rest(rest.node, session)?;
-            }
             if let Some(mut row) = txn.session(session)? {
                 row.ended = true;
                 row.open_turn = None;

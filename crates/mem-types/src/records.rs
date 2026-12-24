@@ -326,7 +326,7 @@ pub struct RestRow {
     pub node: NodeId,
     /// The session that gave the rest.
     pub session: SessionId,
-    /// That session's turn count at which the rest ends at the latest.
+    /// That session's turn count at which the rest ends.
     pub rest_until: u64,
 }
 

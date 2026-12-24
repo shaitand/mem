@@ -589,7 +589,7 @@ chosen_values! {
     backup_keep: u64 = 5, [at_least(1.0), open()];
     /// `SERVE_WAIT`: how long a client waits for the store process, in
     /// milliseconds.
-    serve_wait: u64 = 5_000, [at_least(1.0), open()];
+    serve_wait: u64 = 60_000, [at_least(1.0), open()];
     /// `SERVE_IDLE`: how long the store process stays with no client, in
     /// milliseconds.
     serve_idle: u64 = 10 * 60 * 1000, [at_least(1.0), open()];
@@ -855,7 +855,7 @@ mod tests {
         ("stale_after", 86_400_000.0),
         ("backup_every", 50.0),
         ("backup_keep", 5.0),
-        ("serve_wait", 5_000.0),
+        ("serve_wait", 60_000.0),
         ("serve_idle", 600_000.0),
         ("hook_deadline", 1_500.0),
     ];

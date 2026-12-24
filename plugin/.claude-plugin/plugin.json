@@ -1,6 +1,6 @@
 {
   "name": "mem",
-  "version": "0.1.6",
+  "version": "0.1.8",
   "description": "A memory that calls its own contents to mind: facts, commitments, procedures and cautions, offered when the work calls for them and weighed by the attention they are given.",
   "author": { "name": "Michael Fread" },
   "license": "GPL-3.0-or-later"
