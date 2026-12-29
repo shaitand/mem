@@ -77,6 +77,12 @@ pub struct Call {
     /// For a ring 2 element, the sum of its weights to the elements of
     /// ring 1 it is called through; 0 otherwise.
     pub ring2_rel: f64,
+    /// The place of its scope in the precedence of the view, the seat
+    /// first (section 31.2); 0 with no view.
+    pub scope_rank: usize,
+    /// Where `rel` is above 0 only through what near siblings lend: the
+    /// largest presence among those that lent (section 31.7).
+    pub lent: Option<f64>,
 }
 
 impl Call {
@@ -99,6 +105,19 @@ impl Call {
             self.ring2_rel
         } else {
             self.rel
+        }
+    }
+
+    /// The strength `c` of a showing of this call (section 8, "Call
+    /// strength"). A call that is full only through lent weight has the
+    /// largest presence among the siblings that lent, so that what is
+    /// borrowed cannot charge more than its nearness warrants (section
+    /// 31.7).
+    pub fn strength(&self, config: &Config, kind: ShowingKind, ring: u8) -> f64 {
+        let c = call_strength(config, kind, ring, self.full(), self.near);
+        match self.lent {
+            Some(presence) if !self.own && c > 0.0 => presence.min(c),
+            _ => c,
         }
     }
 
@@ -201,6 +220,66 @@ pub fn called_by_exact_words(txn: &dyn Txn, identifying: &[String]) -> MemResult
     Ok(called)
 }
 
+/// Whether another element stands in for this one in the view (section
+/// 31.3, "Shadowing").
+pub fn shadowed(txn: &dyn Txn, node: NodeId) -> bool {
+    txn.view()
+        .is_some_and(|view| view.shadowed_by.contains_key(&node))
+}
+
+/// The place of an element's scope in the precedence of the view.
+fn scope_rank(txn: &dyn Txn, node: &ElementNode) -> usize {
+    txn.view()
+        .and_then(|view| view.rank_of(node.scope))
+        .unwrap_or(0)
+}
+
+/// Where an element's `rel` is above 0 only through what near siblings
+/// lend, the largest presence among those that lent (section 31.7).
+fn lent_only(
+    txn: &dyn Txn,
+    node: NodeId,
+    fired: &[(NodeId, f64)],
+    in_hand: &[(NodeId, f64)],
+    situations: &[(NodeId, f64)],
+) -> MemResult<Option<f64>> {
+    let Some(view) = txn.view().filter(|view| !view.lenders.is_empty()) else {
+        return Ok(None);
+    };
+    let raw = txn.unviewed();
+    let living = |of: NodeId| Ok(raw.element_node(of)?.map(|row| row.scope));
+    let mut own = 0.0;
+    let mut lent = 0.0;
+    let mut largest: Option<f64> = None;
+    let targets = fired
+        .iter()
+        .map(|(target, _)| (*target, 1.0))
+        .chain(
+            in_hand
+                .iter()
+                .filter(|(target, _)| *target != node)
+                .map(|(target, _)| (*target, 1.0)),
+        )
+        .chain(situations.iter().copied());
+    for (target, presence) in targets {
+        let terms = crate::view::terms(raw, view, &living, node, target, 0)?;
+        let mut lent_here = 0.0;
+        for (_, of_sibling, weight) in &terms.lent {
+            lent_here += of_sibling * weight;
+            if of_sibling * weight > 0.0 {
+                largest = Some(largest.map_or(*of_sibling, |held: f64| held.max(*of_sibling)));
+            }
+        }
+        lent += presence * lent_here;
+        own += presence * (terms.total().unwrap_or(0.0) - lent_here);
+    }
+    Ok(if lent > 0.0 && own <= 0.0 {
+        largest
+    } else {
+        None
+    })
+}
+
 /// Works out, for every stored element and trace whatever its state, how
 /// the context calls it at a point (section 8), and gives those that are
 /// called in ring 0 or 1 or are recent, by node. Ring 2 is worked out by
@@ -279,13 +358,18 @@ pub fn compute_calls(
         let Some(last) = page.last() else { break };
         after = Some(last.node);
         for node in page {
+            // An element another stands in for is not called in a view
+            // that sees both (section 31.3).
+            if shadowed(txn, node.node) {
+                continue;
+            }
             let of = sums.get(&node.node);
             let is_exact = exact.contains(&node.node);
             let mut nearness = near.get(&node.node).copied().unwrap_or(0.0);
             if is_exact {
                 nearness = nearness.max(config.exact_near);
             }
-            let recent = rows::is_recent(node.recent_from, view.now, config);
+            let recent = rows::is_recent(&node, view.now, config);
             if of.is_none() && nearness < config.near_call && !recent {
                 continue;
             }
@@ -325,9 +409,17 @@ pub fn compute_calls(
                 continue;
             }
             let prune_weight = rows::prune_weight(txn, node.node)?;
+            let lent = if rel > 0.0 && !own {
+                lent_only(txn, node.node, &fired, &in_hand, &situations)?
+            } else {
+                None
+            };
+            let scope_rank = scope_rank(txn, &node);
             calls.insert(
                 node.node,
                 Call {
+                    scope_rank,
+                    lent,
                     node,
                     version,
                     prune_weight,
@@ -401,10 +493,15 @@ pub fn ring2_calls(
         let Some(node) = txn.element_node(id)? else {
             continue;
         };
+        if shadowed(txn, id) {
+            continue;
+        }
         let version = rows::current_version(txn, &node)?;
         let prune_weight = rows::prune_weight(txn, id)?;
-        let recent = rows::is_recent(node.recent_from, view.now, config);
+        let recent = rows::is_recent(&node, view.now, config);
         calls.push(Call {
+            scope_rank: scope_rank(txn, &node),
+            lent: None,
             node,
             version,
             prune_weight,

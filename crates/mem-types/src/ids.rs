@@ -123,6 +123,21 @@ numbered_id!(
     OccasionId
 );
 numbered_id!(
+    /// A scope (section 31.1). The root is [`ScopeId::ROOT`].
+    ScopeId
+);
+
+impl ScopeId {
+    /// The root: the one scope every store has, an ancestor of every
+    /// other.
+    pub const ROOT: ScopeId = ScopeId(0);
+
+    /// Whether this is the root.
+    pub fn is_root(&self) -> bool {
+        *self == ScopeId::ROOT
+    }
+}
+numbered_id!(
     /// An idle pass (sections 5.8 and 17).
     PassId
 );
@@ -168,6 +183,9 @@ pub enum IdRef {
     Point(PointId),
     /// An idle pass.
     Pass(PassId),
+    /// A turn, written `t` and its number: a source of an element written
+    /// from an episode (section 32.2).
+    Turn(TurnNo),
 }
 
 impl fmt::Display for IdRef {
@@ -177,6 +195,7 @@ impl fmt::Display for IdRef {
             IdRef::Chunk(id) => write!(f, "c{}", id.0),
             IdRef::Point(id) => write!(f, "p{}", id.0),
             IdRef::Pass(id) => write!(f, "i{}", id.0),
+            IdRef::Turn(id) => write!(f, "t{}", id.0),
         }
     }
 }
@@ -211,6 +230,7 @@ impl FromStr for IdRef {
             'c' => Ok(IdRef::Chunk(ChunkId(n))),
             'p' => Ok(IdRef::Point(PointId(n))),
             'i' => Ok(IdRef::Pass(PassId(n))),
+            't' => Ok(IdRef::Turn(TurnNo(n))),
             _ => Err(bad()),
         }
     }

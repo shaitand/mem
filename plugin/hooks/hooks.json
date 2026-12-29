@@ -9,6 +9,9 @@
     "PostToolUse": [
       { "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/mem", "args": ["hook", "post-tool"], "timeout": 10 }] }
     ],
+    "PostToolUseFailure": [
+      { "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/mem", "args": ["hook", "post-tool-failure"], "timeout": 10 }] }
+    ],
     "Stop": [
       { "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/mem", "args": ["hook", "stop"], "timeout": 10 }] }
     ],

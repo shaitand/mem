@@ -15,6 +15,7 @@
 //! round, and the command log, belong to the parts that close turns and
 //! apply requests.
 
+use crate::rows;
 use crate::transaction::IdPool;
 use mem_types::{
     ElementNode, ExposureDetail, ExposureId, ExposureRecord, IdKind, MemResult, OccasionId,
@@ -60,6 +61,7 @@ pub fn write_exposure(
 ) -> MemResult<ExposureId> {
     let id = ExposureId(ids.take(IdKind::Exposure)?);
     txn.put_exposure(&ExposureRecord {
+        seat: rows::seat(txn),
         id,
         session: origin.session.cloned(),
         turn,
@@ -101,6 +103,7 @@ pub fn open_fetched(
     }
     let id = OccasionId(ids.take(IdKind::Occasion)?);
     txn.put_occasion(&OccasionRecord {
+        seat: rows::seat(txn),
         id,
         element: node.current,
         node: node.node,

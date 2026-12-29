@@ -44,11 +44,18 @@ pub enum ErrorCode {
     WrongEngine,
     /// Retries ran out (section 22.1, rule 3).
     Conflict,
+    /// A name that no scope of the store has (section 31.10).
+    UnknownScope,
+    /// An element outside the view of the session (section 31.3).
+    OutOfScope,
+    /// A command the session's mode in a scope does not cover
+    /// (section 31.3).
+    ScopeMode,
 }
 
 impl ErrorCode {
     /// Every code, in the order of the table of section 30.1.
-    pub const ALL: [ErrorCode; 14] = [
+    pub const ALL: [ErrorCode; 17] = [
         ErrorCode::UnknownId,
         ErrorCode::NotLive,
         ErrorCode::NoSession,
@@ -63,6 +70,9 @@ impl ErrorCode {
         ErrorCode::StoreTooNew,
         ErrorCode::WrongEngine,
         ErrorCode::Conflict,
+        ErrorCode::UnknownScope,
+        ErrorCode::OutOfScope,
+        ErrorCode::ScopeMode,
     ];
 
     /// The code as it is written in a reply.
@@ -82,6 +92,9 @@ impl ErrorCode {
             ErrorCode::StoreTooNew => "store_too_new",
             ErrorCode::WrongEngine => "wrong_engine",
             ErrorCode::Conflict => "conflict",
+            ErrorCode::UnknownScope => "unknown_scope",
+            ErrorCode::OutOfScope => "out_of_scope",
+            ErrorCode::ScopeMode => "scope_mode",
         }
     }
 
@@ -240,6 +253,9 @@ mod tests {
             "store_too_new",
             "wrong_engine",
             "conflict",
+            "unknown_scope",
+            "out_of_scope",
+            "scope_mode",
         ];
         let actual: Vec<_> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
         assert_eq!(actual, expected);

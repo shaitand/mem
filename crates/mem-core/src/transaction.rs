@@ -5,9 +5,10 @@
 //!
 //! Implemented here: the ids an operation takes before its transaction and
 //! uses again when it is run again ([`IdPool`]); running an operation in one
-//! transaction and running it again from fresh reads when its commit loses a
-//! conflict, up to `STORE_RETRY` times, then the error `conflict` with no
-//! change ([`run`], rules 2 and 3); and the counter `seq` that every
+//! transaction and running it again from fresh reads when it loses a
+//! conflict, at its beginning, inside or at its commit, up to `STORE_RETRY`
+//! times, then the error `conflict` with no change ([`run`], rules 2 and
+//! 3); and the counter `seq` that every
 //! operation that changes what is learned raises by 1, so that any two of
 //! them conflict and commit one after the other ([`bump_seq`], rule 7).
 //!
@@ -83,6 +84,13 @@ pub fn bump_seq(txn: &mut dyn Txn, config: &Config) -> StoreResult<StoreWide> {
 /// up to `STORE_RETRY` times; after that it fails with the error `conflict`
 /// and nothing is changed (rule 3). Any other error rolls the transaction
 /// back and is returned.
+///
+/// A run that cannot begin has lost a conflict as well. A store that takes
+/// one writer at a time gives an operation that is run again its turns to
+/// write before anything else, and a turn that is not had within the
+/// store's bound of waiting is a lost conflict (section 22.2). The writer
+/// in the way is slow, not gone, so that run counts as one of the runs and
+/// the next one stands in line again.
 pub fn run<T>(
     store: &dyn Store,
     config: &Config,
@@ -93,15 +101,17 @@ pub fn run<T>(
     loop {
         runs_left -= 1;
         ids.rewind();
-        let mut txn = store.begin()?;
-        let outcome = match operation(txn.as_mut(), ids) {
-            Ok(value) => txn.commit().map(|()| value).map_err(MemError::from),
-            Err(error) => {
-                // The error of the operation is the one to report; a roll
-                // back that fails leaves nothing behind either way.
-                let _ = txn.roll_back();
-                Err(error)
-            }
+        let outcome = match store.begin() {
+            Ok(mut txn) => match operation(txn.as_mut(), ids) {
+                Ok(value) => txn.commit().map(|()| value).map_err(MemError::from),
+                Err(error) => {
+                    // The error of the operation is the one to report; a
+                    // roll back that fails leaves nothing behind either way.
+                    let _ = txn.roll_back();
+                    Err(error)
+                }
+            },
+            Err(error) => Err(MemError::from(error)),
         };
         match outcome {
             Err(MemError::Store(StoreError::Conflict)) if runs_left > 0 => continue,
@@ -191,6 +201,62 @@ mod tests {
             world.begin().meta("counter").unwrap().as_deref(),
             Some("other3")
         );
+    }
+
+    /// A store whose line of writers is slow: so many times it gives no
+    /// turn to a transaction that asks to begin.
+    struct SlowLine<'s> {
+        store: &'s dyn Store,
+        refusals: std::sync::atomic::AtomicU64,
+    }
+
+    impl Store for SlowLine<'_> {
+        fn begin(&self) -> StoreResult<Box<dyn Txn + '_>> {
+            use std::sync::atomic::Ordering;
+            let left = self.refusals.load(Ordering::SeqCst);
+            if left > 0 {
+                self.refusals.store(left - 1, Ordering::SeqCst);
+                return Err(StoreError::Conflict);
+            }
+            self.store.begin()
+        }
+
+        fn next_id(&self, kind: IdKind) -> StoreResult<u64> {
+            self.store.next_id(kind)
+        }
+    }
+
+    #[test]
+    fn r22_1_3_a_run_that_cannot_begin_has_lost_a_conflict_and_the_operation_is_run_again() {
+        let mut world = World::new();
+        world.config.store_retry = 3;
+        let slow = |refusals: u64| SlowLine {
+            store: &world.store,
+            refusals: std::sync::atomic::AtomicU64::new(refusals),
+        };
+        // Three runs find no turn; the fourth, the last allowed, is done.
+        let store = slow(3);
+        let mut ids = IdPool::new(&store);
+        let mut runs = 0;
+        run(&store, &world.config, &mut ids, |txn, _| {
+            runs += 1;
+            txn.put_meta("k", "v")?;
+            Ok(())
+        })
+        .expect("the operation is done once it has its turn");
+        assert_eq!(runs, 1, "the runs that could not begin did nothing");
+        assert_eq!(world.begin().meta("k").unwrap().as_deref(), Some("v"));
+        // A run that cannot begin is one of the runs: a line that never
+        // moves ends in the error `conflict`, and nothing is changed.
+        let store = slow(4);
+        let mut ids = IdPool::new(&store);
+        let result: MemResult<()> = run(&store, &world.config, &mut ids, |txn, _| {
+            txn.put_meta("k", "again")?;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().code(), Some(ErrorCode::Conflict));
+        assert_eq!(world.begin().meta("k").unwrap().as_deref(), Some("v"));
+        assert_eq!(world.store.open_transactions(), 0);
     }
 
     #[test]

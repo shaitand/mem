@@ -18,13 +18,15 @@
 use crate::Env;
 use crate::records::{Origin, open_fetched, open_turn_of};
 use crate::rows::{self, resolve_element};
+use crate::scopes;
+use crate::shared;
 use crate::transaction::{IdPool, bump_seq};
 use crate::triggers::{TriggerInput, find_or_make, normal_spec};
 use crate::vector_text::{element_index_text, element_vector_text, embed_one};
 use mem_types::{
     Check, CheckSpec, ChunkIdentity, Config, ElementForm, ElementId, ElementKind, ElementVersion,
-    EmbedUse, ErrorCode, Holder, IdKind, IdRef, MeaningVector, MemError, MemResult, NodeId,
-    OccasionId, Source, StoreError, TriggerSpec, TriggerType, Txn, WordRow,
+    EmbedUse, ErrorCode, Holder, IdKind, IdRef, Lesson, MeaningVector, MemError, MemResult, NodeId,
+    OccasionId, ScopeId, ScopeMode, Source, StoreError, TriggerSpec, TriggerType, Txn, WordRow,
 };
 
 /// What `mem write` is given (section 30.3).
@@ -51,6 +53,21 @@ pub struct WriteInput {
     pub sources: Vec<IdRef>,
     /// The starting `prune_weight`; 0 when not given.
     pub prune_weight: Option<f64>,
+    /// The scope the element goes to: a loaded scope the session holds
+    /// `full` (section 31.3). Without it the element goes to the session's
+    /// write scope.
+    pub scope: Option<String>,
+    /// The project's write scope, as its configuration names it. It is
+    /// taken where the write names no scope and the session holds it
+    /// `full`; otherwise the element goes to the seat.
+    pub default_scope: Option<String>,
+    /// The scope of the project the session works in, as the client names
+    /// it. A session that sits in that scope and `global` and nothing
+    /// else writes to it: loading `global` lets a project read what is
+    /// shared, and does not move what the project learns out of it.
+    pub project_scope: Option<String>,
+    /// The element this one shadows (section 31.3, "Shadowing").
+    pub shadows: Option<ElementId>,
 }
 
 /// What `mem revise` is given: any field of a write except `kind`. A field
@@ -74,6 +91,10 @@ pub struct ReviseInput {
     pub check: Option<CheckSpec>,
     /// New sources, replacing the old ones.
     pub sources: Option<Vec<IdRef>>,
+    /// The scope the element moves to: a loaded scope the session holds
+    /// `full` (section 31.3). All its versions go with it and nothing else
+    /// changes.
+    pub scope: Option<String>,
 }
 
 /// A write that has passed the checks, with its meaning vector computed
@@ -100,6 +121,22 @@ pub struct WriteOutcome {
     /// The `fetched` occasion of the new element, where the command came
     /// from a session with a turn open.
     pub occasion: Option<OccasionId>,
+    /// The element nearest in meaning that the writer already sees, where
+    /// one is at least `NEAR_CALL` near (section 19).
+    pub nearest: Option<Nearest>,
+}
+
+/// An element already kept that a new one is near in meaning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nearest {
+    /// Its id.
+    pub id: ElementId,
+    /// Its kind.
+    pub kind: ElementKind,
+    /// Its gist.
+    pub gist: String,
+    /// How near the two are.
+    pub nearness: f64,
 }
 
 /// What becomes of the stored meaning vector at a revision.
@@ -293,8 +330,19 @@ fn resolve_sources(txn: &dyn Txn, given: &[IdRef]) -> MemResult<Sources> {
                     text_hash: row.text_hash,
                 }
             }
+            IdRef::Turn(turn) => {
+                // A turn an element is written from, as a review of the
+                // episode names it (section 32.2).
+                txn.turn(*turn)?.filter(|row| !row.open).ok_or_else(|| {
+                    MemError::refused(
+                        ErrorCode::UnknownId,
+                        format!("no closed turn has the id t{}", turn.get()),
+                    )
+                })?;
+                Source::Turn { turn: *turn }
+            }
             IdRef::Point(_) | IdRef::Pass(_) => {
-                return Err(bad("a source is an element or a chunk"));
+                return Err(bad("a source is an element, a chunk or a turn"));
             }
         };
         if !sources.stored.contains(&source) {
@@ -311,7 +359,7 @@ fn document_paths(sources: &[Source]) -> Vec<String> {
         let path = match source {
             Source::Chunk { identity, .. } => &identity.path,
             Source::Document { path } => path,
-            Source::Element { .. } => continue,
+            Source::Element { .. } | Source::Turn { .. } => continue,
         };
         if !paths.contains(path) {
             paths.push(path.clone());
@@ -429,17 +477,70 @@ pub fn apply_write(
         superseded: false,
     };
     let starting = input.prune_weight.unwrap_or(0.0);
-    let node_row = rows::new_element_node(node, input.kind, id, now, starting);
+    let mut node_row = rows::new_element_node(node, input.kind, id, now, starting);
+    node_row.scope = write_scope(txn, input)?;
+    node_row.shadows = match input.shadows {
+        Some(shadowed) => Some(shadowed_by_write(
+            txn,
+            shadowed,
+            input.kind,
+            node_row.scope,
+        )?),
+        None => None,
+    };
     txn.put_element_version(&version)?;
+    // The record of the element's own scope first: the node row of an
+    // element in the root starts settled at what that record holds.
+    shared::start_row(txn, config, &node_row, starting, &own)?;
     txn.put_element_node(&node_row)?;
-    rows::make_row(txn, config, node, starting, &own)?;
+    if node_row.shadows.is_some() {
+        scopes::note_shadow(txn, &node_row)?;
+    }
     index_element(txn, env, &version)?;
+    let mut nearest = None;
     if let Some(vector) = &prepared.vector {
         txn.put_element_vector(node, vector)?;
         if let Some(calibration) = rows::calibration_in_use(txn, env, &wide)? {
-            rows::record_pairs(txn, env, &calibration, node, vector)?;
+            // The nearest the writer sees is given back, so that a repeat
+            // is noticed when it is made. Only one of its own kind can be
+            // a repeat of it, and the element it shadows is near it by
+            // design. Nearness stops at 1, so among those it calls equally
+            // near the one whose vector is closest is taken.
+            let mut best: Option<(f64, f64, mem_types::ElementNode)> = None;
+            for pair in rows::record_pairs(txn, env, &calibration, node, vector)? {
+                let other = if pair.a == node { pair.b } else { pair.a };
+                let Some(row) = txn.element_node(other)? else {
+                    continue;
+                };
+                if !row.state.is_live() || row.kind != input.kind || node_row.shadows == Some(other)
+                {
+                    continue;
+                }
+                let closeness = txn
+                    .element_vector(other)?
+                    .and_then(|theirs| mem_types::cosine(&vector.values, &theirs.values))
+                    .unwrap_or(0.0);
+                let nearer = best.as_ref().is_none_or(|(nearness, closest, _)| {
+                    (pair.nearness, closeness) > (*nearness, *closest)
+                });
+                if nearer {
+                    best = Some((pair.nearness, closeness, row));
+                }
+            }
+            if let Some((nearness, _, row)) = best {
+                let held = rows::current_version(txn, &row)?;
+                nearest = Some(Nearest {
+                    id: held.id,
+                    kind: row.kind,
+                    gist: held.gist.clone(),
+                    nearness,
+                });
+            }
         }
     }
+    // An element written from an episode the open pass has reviewed is a
+    // lesson of that pass (section 32.3).
+    note_lessons(txn, node, &version.sources)?;
 
     let mut occasion = None;
     if let Some(turn) = open_turn_of(txn, origin)? {
@@ -457,7 +558,100 @@ pub fn apply_write(
         node,
         names,
         occasion,
+        nearest,
     })
+}
+
+/// Records, in the open pass, each turn among the sources that the pass
+/// has reviewed as an episode.
+fn note_lessons(txn: &mut dyn Txn, node: NodeId, sources: &[Source]) -> MemResult<()> {
+    let Some(mut pass) = txn.open_pass()? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for source in sources {
+        if let Source::Turn { turn } = source
+            && txn
+                .turn(*turn)?
+                .is_some_and(|row| row.reviewed == Some(pass.id))
+        {
+            pass.lessons.push(Lesson { turn: *turn, node });
+            changed = true;
+        }
+    }
+    if changed {
+        txn.put_pass(&pass)?;
+    }
+    Ok(())
+}
+
+/// The scope a new element goes to (section 31.3): the one the write
+/// names, which the session must load and hold `full`; else the project's
+/// write scope where the session holds that one `full`; else, for a
+/// session that sits in the project's scope and `global` and nothing
+/// else, the project's scope; else the seat.
+///
+/// The seat is where the session really sits, whatever the client that
+/// sent the write knows of it: a session that loads a role as well writes
+/// to its seat, the narrowest scope it has.
+fn write_scope(txn: &dyn Txn, input: &WriteInput) -> MemResult<ScopeId> {
+    if let Some(name) = &input.scope {
+        let scope = scopes::named_in_view(txn, name)?;
+        scopes::require_full(txn, scope)?;
+        return Ok(scope);
+    }
+    let Some(view) = txn.view() else {
+        return Ok(ScopeId::ROOT);
+    };
+    let held_full = |name: &String| {
+        view.loaded
+            .iter()
+            .find(|loaded| loaded.name == *name && loaded.mode == ScopeMode::Full)
+            .map(|loaded| loaded.scope)
+    };
+    if let Some(scope) = input.default_scope.as_ref().and_then(held_full) {
+        return Ok(scope);
+    }
+    if let Some(project) = &input.project_scope
+        && let Some(scope) = held_full(project)
+    {
+        let all = scopes::Scopes::read(txn)?;
+        let mut members: Vec<String> = all
+            .get(view.seat)
+            .map(|seat| seat.members.iter().map(|id| all.name_of(*id)).collect())
+            .unwrap_or_default();
+        members.sort();
+        let mut pair = [scopes::GLOBAL_NAME.to_owned(), project.clone()];
+        pair.sort();
+        if members == pair {
+            return Ok(scope);
+        }
+    }
+    Ok(view.seat)
+}
+
+/// The element a new one shadows (section 31.3, "Shadowing"): visible,
+/// live, of the same kind, in a scope the new element's scope is under.
+fn shadowed_by_write(
+    txn: &dyn Txn,
+    id: ElementId,
+    kind: ElementKind,
+    scope: ScopeId,
+) -> MemResult<NodeId> {
+    let (shadowed, _) = resolve_element(txn, id)?;
+    rows::require_live(&shadowed)?;
+    if shadowed.kind != kind {
+        return Err(bad("an element shadows one of its own kind"));
+    }
+    let scopes = scopes::Scopes::read(txn)?;
+    if !scopes.is_under(scope, shadowed.scope) {
+        return Err(bad(format!(
+            "an element shadows one from a wider scope: {:?} is not under {:?}",
+            scopes.name_of(scope),
+            scopes.name_of(shadowed.scope)
+        )));
+    }
+    Ok(shadowed.node)
 }
 
 /// The text of a revision: each field given replaces the old one, each
@@ -488,6 +682,13 @@ pub fn prepare_revise(
 ) -> MemResult<PreparedRevise> {
     let (node, old) = resolve_element(txn, id)?;
     rows::require_live(&node)?;
+    // Revising or moving an element needs its scope held `full`, and so
+    // does the scope it moves to (section 31.3).
+    scopes::require_full(txn, node.scope)?;
+    if let Some(name) = &input.scope {
+        let to = scopes::named_in_view(txn, name)?;
+        scopes::require_full(txn, to)?;
+    }
     let text = merged_text(&old, &input);
     if !old.kind.is_procedure_like()
         && (input.when.is_some()
@@ -608,8 +809,14 @@ pub fn apply_revise(
         None => old.sources.clone(),
     };
     add_document_triggers(txn, ids, &mut own, &document_paths(&stored_sources))?;
+    scopes::require_full(txn, node.scope)?;
+    if let Some(name) = &input.scope {
+        let to = scopes::named_in_view(txn, name)?;
+        scopes::require_full(txn, to)?;
+        node.scope = to;
+    }
     for trigger in &own {
-        rows::ensure_entry(txn, node.node, *trigger)?;
+        shared::ensure_entry(txn, &node, *trigger)?;
     }
 
     let id = ElementId(ids.take(IdKind::Element)?);
@@ -639,6 +846,9 @@ pub fn apply_revise(
         node.last_shown = Some(turn.number);
     }
     txn.put_element_node(&node)?;
+    if node.shadows.is_some() && input.scope.is_some() {
+        scopes::note_shadow(txn, &node)?;
+    }
 
     index_element(txn, env, &version)?;
     let calibration = rows::calibration_in_use(txn, env, &wide)?;

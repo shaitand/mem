@@ -33,6 +33,8 @@ pub struct ResponseInput {
     pub trigger: Option<NodeId>,
     /// The step that made the response.
     pub step: Option<u64>,
+    /// How many elements the one response answers.
+    pub together: u32,
 }
 
 /// Whether a response applies to a kind of element (section 12, the table).
@@ -45,6 +47,17 @@ pub fn applies_to(response: Response, kind: ElementKind) -> bool {
         Response::Resolve => kind == ElementKind::Commitment,
         Response::Followed | Response::Adapted | Response::Declined => kind.is_procedure_like(),
     }
+}
+
+/// Refuses a response the session's hold on the element's scope does not
+/// allow: resolving ends the element for every view, so it needs the scope
+/// held `full` (section 31.3; section 31.12, rule 29). Every other response
+/// changes only what the session's own seat holds.
+pub fn require_mode(txn: &dyn Txn, response: Response, row: &ElementNode) -> MemResult<()> {
+    if response == Response::Resolve && applies_to(response, row.kind) && row.state.is_live() {
+        crate::scopes::require_full(txn, row.scope)?;
+    }
+    Ok(())
 }
 
 /// A note as it is compared: trimmed, in lower case, with white space
@@ -85,6 +98,7 @@ pub fn apply_response(
     if !row.state.is_live() && !rows::is_trace(&row) {
         rows::require_live(&row)?;
     }
+    require_mode(txn, input.response, &row)?;
     let existing = txn
         .occasions_of_turn(turn.number)?
         .into_iter()
@@ -101,6 +115,7 @@ pub fn apply_response(
         }
     };
     occasion.response = Some(input.response);
+    occasion.answered_with = input.together.max(1);
     occasion.released = true;
     // Shown and answered: the showing reached the model.
     occasion.provisional = None;
@@ -115,6 +130,12 @@ pub fn apply_response(
     }
     // Any response clears `insistent`, a bare one included.
     row.insistent = false;
+    // How many times running it has been answered as having no bearing.
+    row.na_run = if input.response == Response::NotApplicable {
+        row.na_run.saturating_add(1)
+    } else {
+        0
+    };
     if applies_to(input.response, row.kind) && row.state.is_live() {
         match input.response {
             // Weighed, and no part of the work in hand: it rests while that

@@ -297,22 +297,28 @@ impl Shared {
 
     /// Writes marks of the id counters in a transaction of their own,
     /// taking the turn to write. `marks` is asked for once the turn is
-    /// held; if it gives none, nothing is written.
+    /// held; if it gives none, nothing is written. A turn that is not had
+    /// in time is a lost conflict, as it is for any writer: the operation
+    /// that wanted the id is run again.
     fn write_marks(&self, marks: &dyn Fn() -> Vec<Mark>) -> StoreResult<Vec<Mark>> {
-        let _turn = match self.driver.writers() {
-            Writers::OneAtATime => Some(self.queue.take(self.writer_wait).map_err(|refused| {
-                StoreError::Engine(match refused {
-                    Refused::TimedOut => format!(
-                        "no id could be reserved: the writer before did not finish within {} ms",
-                        self.writer_wait.as_millis()
-                    ),
-                    Refused::SameThread => {
-                        "no id could be reserved: this thread holds the turn to write".to_owned()
-                    }
-                })
-            })?),
-            Writers::Together => None,
-        };
+        let _turn =
+            match self.driver.writers() {
+                Writers::OneAtATime => {
+                    Some(self.queue.take(self.writer_wait).map_err(|refused| {
+                        match refused {
+                            Refused::TimedOut => {
+                                self.conflicts.fetch_add(1, Ordering::Relaxed);
+                                StoreError::Conflict
+                            }
+                            Refused::SameThread => StoreError::Engine(
+                                "no id could be reserved: this thread holds the turn to write"
+                                    .to_owned(),
+                            ),
+                        }
+                    })?)
+                }
+                Writers::Together => None,
+            };
         let marks = marks();
         if marks.is_empty() {
             return Ok(marks);
@@ -647,7 +653,14 @@ impl Store for SqlStore {
                 // This thread holds the turn in another transaction; the
                 // new one can still read.
                 Err(WriterError::SameThread) => {}
-                Err(WriterError::Store(error)) => return Err(error),
+                Err(WriterError::Store(error)) => {
+                    // The turn was not had in time: the operation is run
+                    // again, and stands in line first then too.
+                    if error == StoreError::Conflict {
+                        txn::mark_lost(shared.number);
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(Box::new(SqlTxn::lazy(shared)))
@@ -669,6 +682,21 @@ impl Store for SqlStore {
     }
 
     fn next_id(&self, kind: IdKind) -> StoreResult<u64> {
+        self.next_id_in_line(kind, true)
+    }
+}
+
+impl SqlStore {
+    /// The next id of a kind. When the room below the mark is used up the
+    /// mark is raised first, in a small transaction that takes the turn to
+    /// write, unless the caller must not stand in this store's line:
+    /// `may_wait` is false for a thread that holds the turn on a higher
+    /// shard of the same store, which could otherwise wait for a writer
+    /// that waits for it (section 22.2, the order of writers). The id is
+    /// then given from above the mark, as it is to the thread that holds
+    /// this store's own turn, and the next commit here writes the mark
+    /// past it.
+    pub(crate) fn next_id_in_line(&self, kind: IdKind, may_wait: bool) -> StoreResult<u64> {
         let shared = &self.shared;
         loop {
             if let Some(id) = shared.ids.give(kind)? {
@@ -677,7 +705,8 @@ impl Store for SqlStore {
             // The room below the mark is used up. A thread that holds the
             // turn to write cannot wait for it; its own commit writes the
             // mark past the ids it takes meanwhile.
-            if shared.driver.writers() == Writers::OneAtATime && shared.queue.held_by_this_thread()
+            if shared.driver.writers() == Writers::OneAtATime
+                && (!may_wait || shared.queue.held_by_this_thread())
             {
                 return shared.ids.give_beyond_mark(kind);
             }
@@ -694,7 +723,9 @@ mod tests {
     use crate::driver::Value;
     use crate::schema::Migration;
     use crate::testdir::TestDir;
-    use mem_types::{MetaRow, NodeId, Row, WeightEntry};
+    use mem_types::{
+        ElementNode, MetaRow, NodeId, Row, SessionId, SessionRow, TurnNo, WeightEntry,
+    };
 
     // ----- an invented earlier schema, to prove the migration mechanism -----
     //
@@ -987,7 +1018,7 @@ mod tests {
         store.close().unwrap();
         let before = std::fs::read(&path).unwrap();
 
-        // The program of today knows version 1 only.
+        // The program of today knows no version above its own.
         let refused = SqlStore::open(&path, &options());
         assert_eq!(
             refused.err(),
@@ -1007,10 +1038,155 @@ mod tests {
 
     const SCHEMA_VERSION_OF_TODAY: u64 = schema::SCHEMA_VERSION;
 
+    /// The layout version 1 shipped with: today's without the tables of
+    /// scopes and without a session's seat and stack.
+    fn shipped_v1(conn: &mut dyn Conn) -> StoreResult<()> {
+        let today = schema::create_script();
+        let script: String = today
+            .lines()
+            .filter(|line| {
+                !["scopes", "layers", "records", "view_wides"]
+                    .iter()
+                    .any(|table| line.contains(&format!(" {table} ")))
+            })
+            .map(|line| line.replace(", seat INTEGER, stack TEXT", "") + "\n")
+            .collect();
+        assert!(!script.contains("scopes") && !script.contains("seat"));
+        assert_eq!(script.matches("CREATE TABLE").count(), 26);
+        conn.run_script(&script)
+    }
+
+    static AS_SHIPPED_V1: SchemaPlan = SchemaPlan {
+        current: 1,
+        create: shipped_v1,
+        migrations: &[],
+    };
+
     #[test]
-    fn the_plan_of_today_creates_version_1_and_has_no_step_yet() {
-        assert_eq!(schema::PLAN.current, 1);
-        assert!(schema::PLAN.migrations.is_empty());
+    fn r31_12_21_a_store_made_before_scopes_is_migrated_and_holds_what_it_held() {
+        let dir = TestDir::new("scopes");
+        let path = dir.file("v1.db");
+        let store = SqlStore::open_with_plan(&path, &options(), &AS_SHIPPED_V1).unwrap();
+        assert_eq!(store.opened().schema_version, 1);
+        // A session as version 1 wrote it: eight columns.
+        let mut conn = store.shared.take_conn().unwrap();
+        schema::in_transaction(conn.as_mut(), &mut |conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, turn_count, open_round, open_turn, last_turn, \
+                 ended, last_request, working_folder) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                &[
+                    Value::Text("old"),
+                    Value::Int(4),
+                    Value::Null,
+                    Value::Null,
+                    Value::Int(9),
+                    Value::Int(0),
+                    Value::Int(77),
+                    Value::Text("/work"),
+                ],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        store.shared.give_conn(conn);
+        let node = ElementNode {
+            node: NodeId(3),
+            settle_base: 0.1 + 0.2,
+            ..ElementNode::default()
+        };
+        let entry = WeightEntry {
+            owner: NodeId(3),
+            target: NodeId(0),
+            weight: 0.1 + 0.2,
+            ..WeightEntry::default()
+        };
+        let mut txn = store.begin().unwrap();
+        txn.put_element_node(&node).unwrap();
+        txn.put_weight(&entry).unwrap();
+        txn.commit().unwrap();
+        let body_before = {
+            let mut conn = store.shared.take_conn().unwrap();
+            let mut body = String::new();
+            conn.query("SELECT body FROM element_nodes", &[], &mut |cols| {
+                body = codec::text_at(cols, 0)?.to_owned();
+                Ok(())
+            })
+            .unwrap();
+            store.shared.give_conn(conn);
+            body
+        };
+        store.close().unwrap();
+
+        let store = SqlStore::open(&path, &options()).unwrap();
+        assert_eq!(store.opened().migrated_from, Some(1));
+        assert_eq!(store.opened().schema_version, 2);
+        assert!(store.opened().migration_backup.is_some());
+        assert_eq!(store.integrity_check().unwrap(), Vec::<String>::new());
+        // It has the tables and indexes of a store made today.
+        let fresh = SqlStore::open(dir.file("fresh.db"), &options()).unwrap();
+        let names = |store: &SqlStore| -> Vec<String> {
+            layout(store).into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(names(&store), names(&fresh));
+        fresh.close().unwrap();
+        let mut txn = store.begin().unwrap();
+        // What the store held is the record of the root scope, as it stood.
+        assert_eq!(txn.element_node(NodeId(3)).unwrap(), Some(node.clone()));
+        assert_eq!(txn.weight(NodeId(3), NodeId(0)).unwrap(), Some(entry));
+        let old = txn.session(&SessionId::from("old")).unwrap().unwrap();
+        assert_eq!(old.turn_count, 4);
+        assert_eq!(old.last_turn, Some(TurnNo(9)));
+        assert_eq!(old.working_folder.as_deref(), Some("/work"));
+        assert!(old.seat.is_root() && old.stack.is_empty());
+        for table in [Table::Scope, Table::Layer, Table::Record, Table::ViewWide] {
+            assert_eq!(txn.count(table).unwrap(), 0, "{table:?}");
+        }
+        // And today's rows can be written beside it.
+        let seated = SessionRow {
+            seat: mem_types::ScopeId(7),
+            stack: vec![mem_types::StackEntry {
+                scope: mem_types::ScopeId(7),
+                mode: Some(mem_types::ScopeMode::Weights),
+            }],
+            ..old.clone()
+        };
+        txn.put_session(&seated).unwrap();
+        txn.put_layer(&mem_types::LayerEntry {
+            scope: mem_types::ScopeId(7),
+            owner: NodeId(3),
+            target: NodeId(0),
+            weight: -0.125,
+        })
+        .unwrap();
+        // The element is written again unchanged: not a byte of its record
+        // differs from what version 1 wrote.
+        txn.put_element_node(&node).unwrap();
+        txn.commit().unwrap();
+        let txn = store.begin().unwrap();
+        assert_eq!(txn.session(&seated.id).unwrap(), Some(seated));
+        assert_eq!(
+            txn.layer(mem_types::ScopeId(7), NodeId(3), NodeId(0))
+                .unwrap(),
+            Some(-0.125)
+        );
+        txn.roll_back().unwrap();
+        let mut conn = store.shared.take_conn().unwrap();
+        let mut body_after = String::new();
+        conn.query("SELECT body FROM element_nodes", &[], &mut |cols| {
+            body_after = codec::text_at(cols, 0)?.to_owned();
+            Ok(())
+        })
+        .unwrap();
+        store.shared.give_conn(conn);
+        assert_eq!(body_after, body_before);
+    }
+
+    #[test]
+    fn the_plan_of_today_creates_version_2_and_reaches_it_from_version_1() {
+        assert_eq!(schema::PLAN.current, 2);
+        assert_eq!(schema::PLAN.migrations.len(), 1);
+        assert_eq!(schema::PLAN.migrations[0].from, 1);
+        assert_eq!(schema::PLAN.migrations[0].to, 2);
         let dir = TestDir::new("plan");
         let store = SqlStore::open(dir.file("s.db"), &options()).unwrap();
         assert_eq!(
@@ -1019,7 +1195,7 @@ mod tests {
                 created: true,
                 migrated_from: None,
                 migration_backup: None,
-                schema_version: 1,
+                schema_version: 2,
             }
         );
         assert_eq!(store.engine(), "sqlite");

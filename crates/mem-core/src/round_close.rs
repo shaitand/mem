@@ -15,16 +15,19 @@
 //! lead to a review and never to a change of weight.
 
 use crate::Env;
-use crate::attribution::counts;
+use crate::attribution::{counts, set_aside, share_base};
 use crate::averages::{enter, entry_or_zero, settle};
+use crate::context::make_present;
 use crate::fade::fades_of_turns;
+use crate::rows;
+use crate::shared;
 use crate::transaction::bump_seq;
 use mem_types::{
     ContextEntry, ElementKind, ElementNode, ErrorCode, FadeRecord, MemError, MemResult, NodeId,
-    OccasionRecord, PRUNING_NODE, Rating, Response, RoundId, RoundNo, StoreWide, TurnNo, TurnRow,
-    Txn,
+    NodeKind, OccasionRecord, PRUNING_NODE, Rating, Response, RoundId, RoundNo, ScopeId, StoreWide,
+    TurnNo, TurnRow, Txn, ViewWide,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a round close did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -206,13 +209,22 @@ pub fn close_round(
     let mut turns: BTreeMap<TurnNo, TurnRow> = BTreeMap::new();
     let mut by_node: BTreeMap<NodeId, Vec<OccasionRecord>> = BTreeMap::new();
     for number in &row.turns {
-        let Some(turn) = txn.turn(*number)? else {
+        let Some(mut turn) = txn.turn(*number)? else {
             continue;
         };
+        // An element merged away since the turn is the one it was merged
+        // into: what attention adds goes to no dead node (section 32.4).
+        turn.context = rows::kept_context(txn, &turn.context)?;
         let mut occasions = txn.occasions_of_turn(*number)?;
         occasions.sort_by_key(|o| o.id);
         for occasion in occasions {
-            by_node.entry(occasion.node).or_default().push(occasion);
+            // What was measured on an element merged away during the round
+            // is the kept element's: a merge loses no attention (section
+            // 32.6, rule 33).
+            by_node
+                .entry(rows::kept_node(txn, occasion.node)?)
+                .or_default()
+                .push(occasion);
         }
         turns.insert(*number, turn);
     }
@@ -222,8 +234,53 @@ pub fn close_round(
             .turn
             .and_then(|turn| turns.get(&turn))
             .filter(|turn| turn.measured)
-            .map_or(0.0, |turn| turn.total_thinking as f64)
+            .map_or(0.0, share_base)
     };
+    // The context each turn's attention is divided among, by the answers
+    // as they stand now: an element answered `not_applicable` in a turn
+    // is no part of that turn's context, and one whose answer was changed
+    // from that on looking back is part of it again (sections 7.3 and
+    // 14.1).
+    let mut contexts: BTreeMap<TurnNo, Vec<ContextEntry>> = BTreeMap::new();
+    for (number, turn) in &turns {
+        // In order of node, each node once: a merge since the turn may
+        // have given two entries one node.
+        let mut context = Vec::new();
+        for entry in &turn.context {
+            make_present(&mut context, entry.node, entry.kind, entry.presence);
+        }
+        contexts.insert(*number, context);
+    }
+    // Where an element was answered `not_applicable`, and where it was
+    // attended with another answer or none. After a merge one element may
+    // have both in a turn: it then bore on the work there. An occasion
+    // opened by looking back is thought about another turn, and puts the
+    // element in neither.
+    let mut said_aside: BTreeSet<(TurnNo, NodeId)> = BTreeSet::new();
+    let mut bearing: BTreeSet<(TurnNo, NodeId)> = BTreeSet::new();
+    for (node_id, occasions) in &by_node {
+        for occasion in occasions {
+            let Some(turn) = occasion.turn else {
+                continue;
+            };
+            if set_aside(occasion) {
+                said_aside.insert((turn, *node_id));
+            } else if occasion.attention.amount > 0.0 && occasion.context_of.is_none() {
+                bearing.insert((turn, *node_id));
+            }
+        }
+    }
+    let aside: BTreeSet<(TurnNo, NodeId)> = said_aside.difference(&bearing).copied().collect();
+    for (turn, node_id) in &aside {
+        if let Some(context) = contexts.get_mut(turn) {
+            context.retain(|entry| entry.node != *node_id || entry.kind != NodeKind::Element);
+        }
+    }
+    for (turn, node_id) in &bearing {
+        if let Some(context) = contexts.get_mut(turn) {
+            make_present(context, *node_id, NodeKind::Element, 1.0);
+        }
+    }
     let mut outcome = RoundOutcome {
         number,
         rating,
@@ -254,13 +311,34 @@ pub fn close_round(
             let Some(turn) = occasion.turn.and_then(|t| turns.get(&t)) else {
                 continue;
             };
+            // What the attention adds to other entries goes to the
+            // context of the occasion's turn; for an occasion opened by
+            // looking back at an answer, to the context of the turn of
+            // that answer. Attention to an element answered
+            // `not_applicable` there adds to no other entry: the element
+            // itself is remembered, and nothing ties it to work it had
+            // no bearing on.
+            let judged = occasion
+                .context_of
+                .filter(|judged| contexts.contains_key(judged));
+            let of_turn = judged.unwrap_or(turn.number);
+            let tied_to_nothing = match judged {
+                Some(judged) => aside.contains(&(judged, *node_id)),
+                None => set_aside(occasion),
+            };
+            let no_context = Vec::new();
+            let context = if tied_to_nothing {
+                &no_context
+            } else {
+                contexts.get(&of_turn).unwrap_or(&no_context)
+            };
             let counting = counts(occasion);
             if counting > 0.0 {
                 let g = counting / total * (1.0 + e);
                 strength.weight += g;
                 prune.weight -= g;
                 gain += g;
-                for (target, part) in divide(g, &turn.context, *node_id) {
+                for (target, part) in divide(g, context, *node_id) {
                     *to_entries.entry(target).or_default() += part;
                 }
             }
@@ -280,7 +358,7 @@ pub fn close_round(
                     continue;
                 };
                 let g = part.cancelled / total * (1.0 + e);
-                for (target, amount) in divide(g, &turn.context, *node_id) {
+                for (target, amount) in divide(g, context, *node_id) {
                     if !fade.context.iter().any(|entry| entry.node == target) {
                         *to_entries.entry(target).or_default() += amount;
                     }
@@ -289,20 +367,39 @@ pub fn close_round(
         }
         // Step 5: the sum of what step 3 added enters each entry's moving
         // average as one value.
+        // In a seat other than the root every change is shared among the
+        // loaded scopes that see the element (section 31.8).
+        let books = shared::books(txn, &node);
         if gain > 0.0 {
-            enter(&mut strength.average, gain, config.x);
-            txn.put_weight(&strength)?;
-            txn.put_weight(&prune)?;
+            match &books {
+                Some(books) => {
+                    books.gain(txn, *node_id, gain, config.x)?;
+                    books.prune(txn, -gain)?;
+                }
+                None => {
+                    enter(&mut strength.average, gain, config.x);
+                    txn.put_weight(&strength)?;
+                    txn.put_weight(&prune)?;
+                }
+            }
             outcome.gains.push((*node_id, gain));
         }
         for (target, amount) in &to_entries {
-            // An entry that does not exist is made at 0 first.
-            let mut entry = entry_or_zero(txn, *node_id, *target)?;
-            entry.weight += amount;
-            enter(&mut entry.average, *amount, config.x);
-            txn.put_weight(&entry)?;
+            match &books {
+                Some(books) => books.gain(txn, *target, *amount, config.x)?,
+                None => {
+                    // An entry that does not exist is made at 0 first.
+                    let mut entry = entry_or_zero(txn, *node_id, *target)?;
+                    entry.weight += amount;
+                    enter(&mut entry.average, *amount, config.x);
+                    txn.put_weight(&entry)?;
+                }
+            }
         }
-        settle(txn, &mut node, config.x)?;
+        match &books {
+            Some(books) => books.settle(txn, config.x)?,
+            None => settle(txn, &mut node, config.x)?,
+        }
 
         // Step 6: valence. At most one count per element per round.
         let refs: Vec<&OccasionRecord> = occasions.iter().collect();
@@ -334,7 +431,14 @@ pub fn close_round(
     // Step 4: `s_mean` takes in the share of each measured occasion of the
     // round, taken from all its attention, cancelled or not. It is updated
     // after what attention adds and before nothing that reads it here.
-    for occasions in by_node.values() {
+    // With it, in a seat other than the root, `drawn` takes the same share
+    // for the scope the element lives in (section 31.8).
+    let seat = txn
+        .view()
+        .map(|view| view.seat)
+        .filter(|seat| !seat.is_root());
+    let mut drawn: BTreeMap<ScopeId, f64> = BTreeMap::new();
+    for (node_id, occasions) in &by_node {
         for occasion in occasions {
             let total = total_of(occasion);
             if total > 0.0 && occasion.attention.amount > 0.0 {
@@ -342,8 +446,26 @@ pub fn close_round(
                 let count = wide.s_count as f64;
                 wide.s_mean = (wide.s_mean * count + share) / (count + 1.0);
                 wide.s_count = wide.s_count.saturating_add(1);
+                if seat.is_some()
+                    && let Some(element) = txn.unviewed().element_node(*node_id)?
+                {
+                    *drawn.entry(element.scope).or_default() += share;
+                }
             }
         }
+    }
+    if let Some(seat) = seat
+        && !drawn.is_empty()
+    {
+        let raw = txn.unviewed_mut();
+        let mut held = raw.view_wide(seat)?.unwrap_or(ViewWide {
+            seat,
+            ..ViewWide::default()
+        });
+        for (scope, share) in drawn {
+            *held.drawn.entry(scope).or_default() += share;
+        }
+        raw.put_view_wide(&held)?;
     }
 
     // Step 8: the round takes its number.
@@ -359,7 +481,31 @@ pub fn close_round(
     row.held_rating = None;
     row.e = Some(e);
     row.closed = true;
+    // The judgments of section 14.1 that took no measured thought: each
+    // answer judged whose element has an occasion a judgment opened, in a
+    // measured turn, with no attention.
+    let unthought = by_node
+        .values()
+        .map(|occasions| {
+            let judging_unthought = occasions.iter().any(|occasion| {
+                occasion.context_of.is_some()
+                    && occasion.attention.amount <= 0.0
+                    && occasion
+                        .turn
+                        .and_then(|turn| turns.get(&turn))
+                        .is_some_and(|turn| turn.measured)
+            });
+            if judging_unthought {
+                occasions.iter().filter(|occasion| occasion.judged).count()
+            } else {
+                0
+            }
+        })
+        .sum::<usize>();
+    row.answers_unthought = u32::try_from(unthought).unwrap_or(u32::MAX);
     txn.put_round(&row)?;
+    // The mark `rated` of each turn of the round (section 32.1).
+    crate::episodes::mark_rated(txn, &row.turns, rating, e)?;
     for occasions in by_node.into_values() {
         for mut occasion in occasions {
             occasion.round_no = Some(number);

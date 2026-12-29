@@ -47,6 +47,7 @@ pub mod num;
 pub mod protocol;
 pub mod records;
 pub mod reference;
+pub mod scope;
 pub mod storage;
 pub mod words;
 
@@ -64,7 +65,8 @@ pub use element::{
 pub use error::{ErrorCode, MemError, MemResult, StoreError, StoreResult};
 pub use ids::{
     ChunkId, CommandId, ComponentId, DocId, ElementId, ExposureId, IdParseError, IdRef, NodeId,
-    OccasionId, PRUNING_NODE, PassId, PointId, RequestId, RoundId, RoundNo, SessionId, TurnNo,
+    OccasionId, PRUNING_NODE, PassId, PointId, RequestId, RoundId, RoundNo, ScopeId, SessionId,
+    TurnNo,
 };
 pub use meaning::{
     Calibration, EmbedUse, MeaningComponent, MeaningFailure, MeaningVector, calibrated_near,
@@ -75,17 +77,24 @@ pub use node::{
     WeightEntry,
 };
 pub use num::{Nearness, Share, Thinking, WallMs, Weight, export_decimal, parse_decimal};
-pub use protocol::{Audience, Operation, Outcome, PROTOCOL_VERSION, Reply, ReplyError, Request};
+pub use protocol::{
+    Audience, OLDEST_PROTOCOL, Operation, Outcome, PROGRAM, PROTOCOL_VERSION, Reply, ReplyError,
+    Request, greeting_answer, older_program, program_numbers, speaks,
+};
 pub use records::{
     ActionArg, ActionRecord, AttentionPart, CallWays, CommandRecord, Complied, Confidence,
     ElementVectorRow, ExposureDetail, ExposureRecord, FadeRecord, FadeTaken, IdleStage, InputRef,
-    MetaRow, OccasionAttention, OccasionRecord, OccasionSource, PairRow, PassPlace, PassRow,
-    PendingEntry, PointKind, PointRecord, Rating, ReportOwner, ReportRow, RequestRecord, Response,
-    RestRow, ReviewRecord, RoundRow, SearchMode, SessionRow, Showing, ShowingKind, ShownUndo,
-    StoreWide, TurnRow,
+    Lesson, MetaRow, OccasionAttention, OccasionRecord, OccasionSource, PairRow, PassPlace,
+    PassRow, PendingEntry, PointKind, PointRecord, Rating, ReportOwner, ReportRow, RequestRecord,
+    Response, RestRow, ReviewRecord, RoundRow, SearchMode, SessionRow, Showing, ShowingKind,
+    ShownUndo, StoreWide, TurnRow,
 };
 pub use reference::{
     ChunkIdentity, ChunkPiece, ChunkRow, ContentHash, DocumentRow, Holder, WordKind, WordRow,
+};
+pub use scope::{
+    Account, JoinNote, LayerEntry, Lender, Loaded, RecordRow, ScopeMode, ScopeRow, StackEntry,
+    View, ViewFields, ViewWide,
 };
 pub use storage::{IdKind, Row, Store, Table, Txn};
 pub use words::WordRules;

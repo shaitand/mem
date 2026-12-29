@@ -202,19 +202,6 @@ pub fn import(store: &dyn Store, path: &str, batch: usize) -> MemResult<u64> {
             }
         }
     }
-    let file = std::fs::File::open(path).map_err(|error| io_error(path, &error))?;
-    let mut lines = BufReader::new(file).lines();
-    let first = lines
-        .next()
-        .transpose()
-        .map_err(|error| io_error(path, &error))?
-        .unwrap_or_default();
-    let format = serde_json::from_str::<Value>(&first)
-        .ok()
-        .and_then(|value| value["mem_export"].as_u64());
-    if format != Some(EXPORT_FORMAT) {
-        return Err(bad(format!("{path} is not an export this program reads")));
-    }
     let mut rows = 0u64;
     let mut pending: Vec<Row> = Vec::with_capacity(batch);
     let put = |pending: &mut Vec<Row>| -> MemResult<()> {
@@ -229,6 +216,35 @@ pub fn import(store: &dyn Store, path: &str, batch: usize) -> MemResult<u64> {
         pending.clear();
         Ok(())
     };
+    each_row(path, |row| {
+        pending.push(row);
+        rows += 1;
+        if pending.len() >= batch {
+            put(&mut pending)?;
+        }
+        Ok(())
+    })?;
+    put(&mut pending)?;
+    Ok(rows)
+}
+
+/// Reads an export, a row at a time. A file that is no export of this
+/// program's is refused, and a line that is no row is an error that names
+/// the line.
+fn each_row(path: &str, mut each: impl FnMut(Row) -> MemResult<()>) -> MemResult<()> {
+    let file = std::fs::File::open(path).map_err(|error| io_error(path, &error))?;
+    let mut lines = BufReader::new(file).lines();
+    let first = lines
+        .next()
+        .transpose()
+        .map_err(|error| io_error(path, &error))?
+        .unwrap_or_default();
+    let format = serde_json::from_str::<Value>(&first)
+        .ok()
+        .and_then(|value| value["mem_export"].as_u64());
+    if format != Some(EXPORT_FORMAT) {
+        return Err(bad(format!("{path} is not an export this program reads")));
+    }
     for (number, line) in lines.enumerate() {
         let line = line.map_err(|error| io_error(path, &error))?;
         if line.trim().is_empty() {
@@ -240,13 +256,19 @@ pub fn import(store: &dyn Store, path: &str, batch: usize) -> MemResult<u64> {
                 number + 2
             )))
         })?;
-        pending.push(row);
-        rows += 1;
-        if pending.len() >= batch {
-            put(&mut pending)?;
-        }
+        each(row)?;
     }
-    put(&mut pending)?;
+    Ok(())
+}
+
+/// Every row of an export (section 31.2: `mem store join` reads the store
+/// it joins from its export).
+pub fn read_rows(path: &str) -> MemResult<Vec<Row>> {
+    let mut rows = Vec::new();
+    each_row(path, |row| {
+        rows.push(row);
+        Ok(())
+    })?;
     Ok(rows)
 }
 

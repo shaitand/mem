@@ -42,26 +42,85 @@ reads a folder marketplace in place:
 
 On Linux the steps are the same; the program is `mem`, not `mem.exe`.
 
-## A store for each project
+## Projects, scopes and stores
 
 What is true in one project may not be true in another, so every project
-begins with a store of its own and nothing in it. A project is the nearest
-folder at or above the working folder that holds `.git`, else the working
-folder itself.
+begins blank. A project is the nearest folder at or above the working folder
+that holds `.git`, else the working folder itself. It is a *scope* of one
+shared store, named `project/<name>`: a session sees what was written in the
+scopes it has loaded and nothing else, and what it learns is shared among
+them by how much of its attention each has drawn (SPEC.md section 31).
 
 ```
-mem store            # which store this project uses
-mem store common     # use the store shared by every project told to
-mem store project    # go back to the project's own store
+mem scope                              # the stack, the seat and the scopes of the store
+mem scope add role/reviewer reviews changes before they merge
+mem scope default project/x role/reviewer:weights   # this project's stack
+mem scope agent reviewer role/reviewer # what an agent of that name adds
+mem scope use role/reviewer            # this session, from its next prompt
+mem store common                       # also load `global`, shared by every project told to
+mem store project                      # stop loading it
 ```
 
-The model has the same switch as the tool `mem_store`, and is told to use it
-only when you say so. Neither store is changed by a move.
+`MEM_SCOPES` names scopes for one client. A scope is held `read`, `weights` or
+`full`, written `name:mode`. A mode is an arrangement among those who share a
+store, not a lock.
+
+A project whose data has to be kept apart is given a store of its own. Nothing
+crosses between two stores.
+
+```
+mem store                  # which store this project uses
+mem store use NAME         # an alternate store, by name or by folder
+mem store shared           # back to the shared store
+mem store join [own|common]  # bring a store from before scopes into the shared one
+```
+
+Which store a project uses is yours to change, at the command line. The model
+has `mem_store` to say which is in use and to load `global`, and is told to do
+that only when you say so. No store is changed by a move.
+
+A project that already had a store of its own from an earlier version goes on
+using it until `mem store join` brings it in as the project's scope; the old
+folder is left as it was. The common store of that version comes in as
+`global`. `mem store` names any such store that is still to be joined, and
+`mem store join own` or `mem store join common` brings the one named. A store
+is brought once: a join that was interrupted is finished by running it again.
 
 The stores are kept in `.mem` in the user's profile folder on Windows, and in
-`$XDG_DATA_HOME/mem` or `~/.local/share/mem` elsewhere: `projects/` holds one
-folder for each project and `common/` the common store. `MEM_STORES` names
-another folder for them. `MEM_HOME` names one store outright, for everything.
+`$XDG_DATA_HOME/mem` or `~/.local/share/mem` elsewhere: `shared/` is the
+shared store, `alternate/` holds the alternate ones, and `projects/` one entry
+for each project. `MEM_STORES` names another folder for them. `MEM_HOME` names
+one store outright, for everything.
+
+## Learning from what happened
+
+In an idle pass the memory brings back the turns most worth a second look:
+those rated worse, cut in on, failed and then done, faded, or costly in
+thought. What is written from one starts with the thinking that the work
+itself took and that no element had claimed (SPEC.md section 32).
+
+```
+mem merge KEEP DROP        # fold one element into another; no attention is lost
+mem why ID [TURN]          # why an element was offered, or was not
+mem health                 # warns when a seat's turns go unmeasured
+```
+
+Nothing is learned from such a turn until a pass reviews it, and a review
+needs a model. To have one made at the end of each session, set this in the
+store's `config.json`:
+
+```
+"idle_command": "mem idle drive"
+```
+
+It runs `claude -p`, allowed the memory's tools and no others, only when a
+pass is due, and it spends your own model use; nothing sets it for you. Where
+`claude` is not on the search path, or another harness is wanted, name the
+program after two dashes: `mem idle drive -- "C:\path to\claude.exe"
+--allowedTools mcp__plugin_mem_mem -p`. The prompt is added after the last
+word, so an option that takes a list of words, as `--allowedTools` does, must
+not be the last one. Without the setting, the end of a session runs the part
+of the pass that needs no model.
 
 ## Licence
 

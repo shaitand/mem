@@ -14,9 +14,10 @@
 //! A request whose id was answered before is answered from the record
 //! (section 22.1, rule 4).
 
-use crate::frames::{FrameKind, frame};
+use crate::frames::{FrameKind, fade_line, frame};
 use crate::responses::{FileCheck, ResponseInput};
 use crate::rows;
+use crate::scopes::Named;
 use crate::sequence::{CallRef, Engine, OpenTurn};
 use crate::transaction::{self, IdPool};
 use crate::triggers::{TriggerInput, find_or_make, normal_spec};
@@ -25,7 +26,7 @@ use crate::versions::{ReviseInput, WriteInput};
 use mem_types::{
     AttentionReport, Check, CheckSpec, DocId, DocumentRow, ElementForm, ElementId, ElementKind,
     ElementState, ErrorCode, IdRef, MemError, MemResult, NodeId, Operation, PointId, Rating, Reply,
-    Request, RequestRecord, Response, SearchMode, SessionId, TriggerType, WallMs,
+    Request, RequestRecord, Response, ScopeMode, SearchMode, SessionId, TriggerType, WallMs,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,15 @@ fn text(args: &Map<String, Value>, name: &str) -> MemResult<Option<String>> {
 
 fn required(args: &Map<String, Value>, name: &str) -> MemResult<String> {
     text(args, name)?.ok_or_else(|| bad(format!("`{name}` is missing")))
+}
+
+/// A switch: absent is off.
+fn flag(args: &Map<String, Value>, name: &str) -> MemResult<bool> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(_) => Err(bad(format!("`{name}` is true or false"))),
+    }
 }
 
 fn number(args: &Map<String, Value>, name: &str) -> MemResult<Option<u64>> {
@@ -212,6 +222,13 @@ fn write_input(args: &Map<String, Value>) -> MemResult<WriteInput> {
         check: check(args)?,
         sources: sources(args)?.unwrap_or_default(),
         prune_weight,
+        scope: text(args, "scope")?,
+        default_scope: text(args, "write_scope")?,
+        project_scope: text(args, "project_scope")?,
+        shadows: match args.get("shadows") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(element_id(args, "shadows")?),
+        },
     })
 }
 
@@ -228,7 +245,115 @@ fn revise_input(args: &Map<String, Value>) -> MemResult<ReviseInput> {
         why: text(args, "why")?,
         check: check(args)?,
         sources: sources(args)?,
+        scope: text(args, "scope")?,
     })
+}
+
+/// One element, as `stats` counts it.
+struct Counted {
+    kind: &'static str,
+    state: String,
+    form: &'static str,
+    live: bool,
+    flagged: bool,
+    marked: bool,
+}
+
+/// The counts of section 30.3: of a store, or of one of its scopes.
+#[derive(Default, serde::Serialize)]
+struct Counts {
+    elements: u64,
+    live: u64,
+    by_kind: BTreeMap<&'static str, u64>,
+    by_state: BTreeMap<String, u64>,
+    by_form: BTreeMap<&'static str, u64>,
+    flagged: u64,
+    marked: u64,
+}
+
+impl Counts {
+    fn add(&mut self, element: &Counted) {
+        self.elements += 1;
+        self.live += u64::from(element.live);
+        *self.by_kind.entry(element.kind).or_default() += 1;
+        *self.by_state.entry(element.state.clone()).or_default() += 1;
+        *self.by_form.entry(element.form).or_default() += 1;
+        self.flagged += u64::from(element.flagged);
+        self.marked += u64::from(element.marked);
+    }
+}
+
+/// The stack a client names: `stack`, a list of `name` or `name:mode`
+/// (section 31.2). Absent, the session keeps the seat it has.
+///
+/// The stack comes from a project's settings and the environment, not
+/// from the command in hand, so an entry that cannot be read does not
+/// fail the command: it is kept as it was written, which is the name of
+/// no scope, and is left out when the seat is worked out, with the rest
+/// of the stack standing.
+fn stack_of(args: &Map<String, Value>) -> MemResult<Option<Vec<Named>>> {
+    let entry = |text: &str| Named::parse(text).unwrap_or_else(|_| Named::plain(text.trim()));
+    match args.get("stack") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(one)) => Ok(Some(vec![entry(one)])),
+        Some(Value::Array(entries)) => Ok(Some(
+            entries
+                .iter()
+                .map(|value| match value {
+                    Value::String(text) => entry(text),
+                    other => Named::plain(&other.to_string()),
+                })
+                .collect(),
+        )),
+        Some(_) => Err(bad("`stack` is a list of scope names")),
+    }
+}
+
+/// Where the client says a command of no session may sit, in order
+/// (section 31.2): names, each without a mode. What is no text is passed
+/// over.
+fn sits_of(args: &Map<String, Value>) -> Vec<String> {
+    let plain = |text: &str| text.split(':').next().unwrap_or(text).trim().to_owned();
+    match args.get("sits") {
+        Some(Value::String(one)) => vec![plain(one)],
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(Value::as_str)
+            .map(plain)
+            .filter(|name| !name.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A list of scope names, each `name` or `name:mode`. One name may be
+/// given as text.
+fn stack_named(args: &Map<String, Value>, key: &str) -> MemResult<Option<Vec<Named>>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(one)) => Ok(Some(vec![Named::parse(one)?])),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .map(|entry| match entry {
+                Value::String(text) => Named::parse(text),
+                _ => Err(bad(format!(
+                    "an entry of `{key}` is a name, or `name:mode`"
+                ))),
+            })
+            .collect::<MemResult<Vec<Named>>>()
+            .map(Some),
+        Some(_) => Err(bad(format!("`{key}` is a list of scope names"))),
+    }
+}
+
+/// `mode`: read, weights or full.
+fn mode_of(args: &Map<String, Value>) -> MemResult<Option<ScopeMode>> {
+    match text(args, "mode")? {
+        None => Ok(None),
+        Some(word) => ScopeMode::from_word(&word)
+            .map(Some)
+            .ok_or_else(|| bad("`mode` is read, weights or full")),
+    }
 }
 
 /// The arguments of an action: an object of name to value, in the order
@@ -306,6 +431,14 @@ impl Handler<'_, '_> {
                 first_reply: self.request.step,
                 working_folder: text(args, "working_folder")?,
                 wall: self.wall,
+                // A turn a command opens keeps the seat of a session that
+                // has one. A session met here for the first time sits
+                // where the client says.
+                stack: if self.engine.last_input_text(session)?.is_some() {
+                    None
+                } else {
+                    stack_of(args)?
+                },
                 ..OpenTurn::default()
             },
         )?;
@@ -316,14 +449,72 @@ impl Handler<'_, '_> {
         let args = object(&self.request.args)?;
         let session = self.request.session.as_ref();
         let call = self.call();
-        let engine = self.engine;
+        // A command given outside any session sits where it says: in the
+        // scope it names as its seat, or in the one it writes to (section
+        // 31.2). It is held to no mode. One that says neither sits in the
+        // first of the places its client names that is a scope of this
+        // store; a name that is none is left out, as it is from a stack.
+        let seated;
+        let mut engine = self.engine;
+        if session.is_none() {
+            let named = match text(&args, "seat")? {
+                Some(name) => Some(name),
+                None if matches!(op, Operation::Write) => text(&args, "scope")?,
+                None => None,
+            };
+            let seat = match named {
+                Some(name) => Some(engine.scope_named(&name)?.id),
+                None => {
+                    let mut found = None;
+                    for name in sits_of(&args) {
+                        match engine.scope_named(&name) {
+                            Ok(row) if !row.is_combined() => {
+                                found = Some(row.id);
+                                break;
+                            }
+                            Ok(_) | Err(MemError::Refused { .. }) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    found
+                }
+            };
+            if let Some(seat) = seat {
+                seated = engine.seated(seat);
+                engine = &seated;
+            }
+        }
+        // `all` shows every element of the store to a look, a list and a
+        // search (section 31.3).
+        let wide;
+        if matches!(op, Operation::Look | Operation::Search | Operation::List)
+            && flag(&args, "all")?
+        {
+            wide = engine.showing_all();
+            engine = &wide;
+        }
         let done = |value: Value| Ok(Some(value));
         match op {
             Operation::Write => {
                 let input = write_input(&args)?;
                 self.ensure_turn(&args)?;
                 let outcome = engine.write(session, input, &call)?;
-                done(json!({ "id": IdRef::Element(outcome.id).to_string() }))
+                let id = IdRef::Element(outcome.id).to_string();
+                // A repeat is easiest to see as it is made (section 19).
+                let frames: Vec<String> = outcome
+                    .nearest
+                    .iter()
+                    .map(|near| {
+                        let held = IdRef::Element(near.id);
+                        reply_frame(&[format!(
+                            "{id} is written. The nearest the memory already holds is {held} {}: {} (nearness {:.2}). If the new one says the same, keep one of them: mem merge {held} {id}.",
+                            near.kind.as_str(),
+                            crate::frames::one_line(&near.gist),
+                            near.nearness
+                        )])
+                    })
+                    .collect();
+                done(json!({ "id": id, "frames": frames }))
             }
             Operation::Look => {
                 self.ensure_turn(&args)?;
@@ -377,6 +568,7 @@ impl Handler<'_, '_> {
                     rounds: number(&args, "rounds")?,
                     trigger: lease_trigger,
                     step: None,
+                    together: u32::try_from(elements.len()).unwrap_or(u32::MAX),
                 };
                 let line = format!(
                     "{} recorded for {}",
@@ -396,10 +588,65 @@ impl Handler<'_, '_> {
                 }
                 self.ensure_turn(&args)?;
                 let (_, point) = engine.respond_each(self.session()?, &elements, &input, &call)?;
+                // An element answered `not_applicable` time after time is
+                // one to fade, or one answered untruly (section 12).
+                let mut lines = vec![line];
+                if response == Response::NotApplicable {
+                    let every = engine.env.config.na_fade;
+                    for (id, run) in engine.na_runs(self.session()?, &elements)? {
+                        if run > 0 && run % every == 0 {
+                            lines.push(fade_line(&IdRef::Element(id).to_string(), run));
+                        }
+                    }
+                }
                 done(json!({
                     "point": IdRef::Point(point.outcome.point).to_string(),
-                    "frames": frames_of(Some(reply_frame(&[line])), point.frames),
+                    "frames": frames_of(Some(reply_frame(&lines)), point.frames),
                 }))
+            }
+            Operation::Amend => {
+                let id = element_id(&args, "id")?;
+                let response: Response = named(
+                    args.get("response")
+                        .ok_or_else(|| bad("`response` is missing"))?,
+                    "the response",
+                )?;
+                let of_turn = match args.get("turn") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => match id_ref(&args, "turn")? {
+                        IdRef::Turn(turn) => Some(turn),
+                        _ => return Err(bad("`turn` is not a turn, such as t44")),
+                    },
+                };
+                let note = text(&args, "note")?;
+                let judged = engine.amend(
+                    self.session()?,
+                    id,
+                    of_turn,
+                    response,
+                    note.as_deref(),
+                    &call,
+                )?;
+                let element = IdRef::Element(id).to_string();
+                let turn = IdRef::Turn(judged.turn);
+                let mut lines = vec![if judged.before == judged.after {
+                    format!(
+                        "\"{}\" stands for {element} in {turn}",
+                        judged.after.as_str()
+                    )
+                } else {
+                    format!(
+                        "{element} in {turn} is now \"{}\", where it was \"{}\"",
+                        judged.after.as_str(),
+                        judged.before.as_str()
+                    )
+                }];
+                if judged.after == Response::NotApplicable
+                    && judged.na_run >= engine.env.config.na_fade
+                {
+                    lines.push(fade_line(&element, judged.na_run));
+                }
+                done(json!({ "frames": [reply_frame(&lines)] }))
             }
             Operation::Revise => {
                 let id = element_id(&args, "id")?;
@@ -470,7 +717,50 @@ impl Handler<'_, '_> {
                 };
                 done(json!({ "frames": [reply_frame(&[line])] }))
             }
-            Operation::Idle => self.idle(&args).map(Some),
+            Operation::Idle => self.idle(engine, &args).map(Some),
+            Operation::Scope => self.scope(engine, &args).map(Some),
+            Operation::Merge => {
+                let keep = element_id(&args, "keep")?;
+                let drop = element_id(&args, "drop")?;
+                let fields = revise_input(&args)?;
+                let fields = (fields != ReviseInput::default()).then_some(fields);
+                self.ensure_turn(&args)?;
+                let merged = engine.merge(session, keep, drop, fields, &call)?;
+                let kept = IdRef::Element(merged.keep).to_string();
+                let line = format!(
+                    "{} is merged into {kept}: what both earned is now in {kept}",
+                    IdRef::Element(drop)
+                );
+                let (point_id, frames) = match merged.point {
+                    Some(point) => (
+                        Some(IdRef::Point(point.outcome.point).to_string()),
+                        point.frames,
+                    ),
+                    None => (None, Vec::new()),
+                };
+                done(json!({
+                    "id": kept,
+                    "point": point_id,
+                    "frames": frames_of(Some(reply_frame(&[line])), frames),
+                }))
+            }
+            Operation::Why => {
+                let id = element_id(&args, "id")?;
+                let turn = match text(&args, "turn")? {
+                    None => None,
+                    Some(word) => match word.parse::<IdRef>() {
+                        Ok(IdRef::Turn(turn)) => Some(turn),
+                        _ => match word.parse::<u64>() {
+                            Ok(number) => Some(mem_types::TurnNo(number)),
+                            Err(_) => {
+                                return Err(bad("`turn` is a turn number, or t and the number"));
+                            }
+                        },
+                    },
+                };
+                let frame = engine.why(session, id, turn)?;
+                done(json!({ "frames": [frame] }))
+            }
             Operation::OpenTurn => {
                 let session = self.session()?;
                 engine.close_abandoned(self.wall)?;
@@ -483,9 +773,11 @@ impl Handler<'_, '_> {
                         wall: self.wall,
                         working_folder: text(&args, "working_folder")?,
                         cut: false,
+                        stack: stack_of(&args)?,
+                        prompt: true,
                     },
                 )?;
-                done(json!({ "turn": opened.turn.get() }))
+                done(json!({ "turn": opened.turn.get(), "left_out": opened.left_out }))
             }
             Operation::Point => {
                 let session = self.session()?;
@@ -533,7 +825,8 @@ impl Handler<'_, '_> {
                 let session = self.session()?;
                 let name = required(&args, "name")?;
                 let index = number(&args, "index")?.and_then(|n| u32::try_from(n).ok());
-                engine.acted_by_name(session, &name, &action_args(&args), index)?;
+                let failed = flag(&args, "failed")?;
+                engine.acted_by_name(session, &name, &action_args(&args), index, failed)?;
                 done(Value::Null)
             }
             Operation::Report => {
@@ -599,10 +892,67 @@ impl Handler<'_, '_> {
         }
     }
 
-    fn idle(&self, args: &Map<String, Value>) -> MemResult<Value> {
+    /// `scope` (section 31.10).
+    fn scope(&self, engine: &Engine<'_>, args: &Map<String, Value>) -> MemResult<Value> {
+        let session = self.request.session.as_ref();
+        let names = |key: &str| -> MemResult<Vec<Named>> {
+            Ok(stack_named(args, key)?.unwrap_or_default())
+        };
+        let lines = match text(args, "cmd")?.as_deref() {
+            None | Some("show") => engine.scope_show(session)?,
+            Some("use") => {
+                let session = session.ok_or_else(|| {
+                    bad("`scope use` changes the stack of a session; outside one, `mem scope default` sets the project's")
+                })?;
+                engine.scope_use(session, &names("names")?, &names("project_stack")?)?
+            }
+            Some("add") => {
+                let parents: Vec<String> = names("parents")?
+                    .into_iter()
+                    .map(|parent| parent.name)
+                    .collect();
+                let row = engine.scope_add(
+                    &required(args, "name")?,
+                    &text(args, "about")?.unwrap_or_default(),
+                    &parents,
+                    mode_of(args)?,
+                )?;
+                vec![format!(
+                    "the scope {} is made [{}]",
+                    row.name,
+                    row.mode.as_str()
+                )]
+            }
+            Some("about") => {
+                let row = engine.scope_about(
+                    &required(args, "name")?,
+                    &text(args, "about")?.unwrap_or_default(),
+                )?;
+                vec![format!(
+                    "{} is for: {}",
+                    row.name,
+                    crate::frames::one_line(&row.about)
+                )]
+            }
+            Some("mode") => {
+                let mode = mode_of(args)?.ok_or_else(|| bad("`mode` is read, weights or full"))?;
+                let row = engine.scope_mode(&required(args, "name")?, mode)?;
+                vec![format!(
+                    "{} is held {} where a stack names no mode",
+                    row.name,
+                    row.mode.as_str()
+                )]
+            }
+            Some(_) => return Err(bad("a scope command is show, use, add, about or mode")),
+        };
+        Ok(json!({ "frames": [reply_frame(&lines)] }))
+    }
+
+    /// `engine` is seated where a command of no session sits, so that a
+    /// pass begun outside any session has that view (section 31.2).
+    fn idle(&self, engine: &Engine<'_>, args: &Map<String, Value>) -> MemResult<Value> {
         let session = self.request.session.as_ref();
         let call = self.call();
-        let engine = self.engine;
         match required(args, "cmd")?.as_str() {
             "begin" => {
                 engine.close_abandoned(self.wall)?;
@@ -629,11 +979,18 @@ impl Handler<'_, '_> {
                 Ok(pass_result(&outcome))
             }
             "run" => {
+                // A pass without reviews has no view (section 31.6).
+                let engine = self.engine;
                 engine.close_abandoned(self.wall)?;
                 let outcome = engine.idle_run()?;
                 Ok(pass_result(&outcome))
             }
-            _ => Err(bad("an idle command is begin, next, keep, end or run")),
+            "due" => {
+                engine.close_abandoned(self.wall)?;
+                let why = engine.idle_due(session)?;
+                Ok(json!({ "due": why.is_none(), "why": why }))
+            }
+            _ => Err(bad("an idle command is begin, next, keep, end, run or due")),
         }
     }
 }
@@ -722,6 +1079,7 @@ impl Engine<'_> {
         name: &str,
         args: &[(String, String)],
         index: Option<u32>,
+        failed: bool,
     ) -> MemResult<()> {
         let turn = self.open_turn_number(session)?;
         let index = match index {
@@ -746,46 +1104,89 @@ impl Engine<'_> {
             }
         };
         match index {
-            Some(index) => self.acted(turn, index),
+            Some(index) => self.acted(turn, index, failed),
             // An action this program never saw a point for: nothing to mark.
             None => Ok(()),
         }
     }
 
-    /// `mem stats` (section 30.3): counts, and the store-wide figures. It
-    /// reads only.
+    /// `mem stats` (section 30.3): counts, for the store and for each of
+    /// its scopes, and the store-wide figures. It reads only.
     pub fn stats(&self) -> MemResult<Value> {
         let txn = self.store.begin_read()?;
         let result = (|| {
             let wide = rows::store_wide(txn.as_ref(), self.env.config)?;
             let nodes = crate::pruning::all_element_nodes(txn.as_ref())?;
-            let mut by_kind: BTreeMap<&str, u64> = BTreeMap::new();
-            let mut by_state: BTreeMap<String, u64> = BTreeMap::new();
-            let mut by_form: BTreeMap<&str, u64> = BTreeMap::new();
-            let (mut flagged, mut marked) = (0u64, 0u64);
-            for node in &nodes {
-                *by_kind.entry(node.kind.as_str()).or_default() += 1;
-                let state = serde_json::to_value(node.state)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                *by_state.entry(state).or_default() += 1;
-                let form = match node.form {
-                    ElementForm::Full => "full",
-                    ElementForm::Gist => "gist",
-                    ElementForm::Stub => "stub",
-                };
-                *by_form.entry(form).or_default() += 1;
-                flagged += u64::from(node.flagged);
-                marked += u64::from(node.marked);
+            // The counts of the whole store, and the same counts for each
+            // scope (section 31.10), each element counted in the scope it
+            // lives in.
+            let scopes = crate::scopes::Scopes::read(txn.as_ref())?;
+            let mut all = Counts::default();
+            let mut by_scope: BTreeMap<String, Counts> = BTreeMap::new();
+            if !scopes.none_stored() {
+                for scope in scopes.all() {
+                    by_scope.insert(scope.name.clone(), Counts::default());
+                }
             }
-            let live = nodes
-                .iter()
-                .filter(|node| node.state != ElementState::Pruned)
-                .count();
+            for node in &nodes {
+                // What a seat keeps for an element is in that seat's
+                // record. Whether it is leased or standing is counted as
+                // the seat of its own scope keeps it; it is flagged or
+                // marked where any seat has it so.
+                let records = if scopes.none_stored() {
+                    Vec::new()
+                } else {
+                    txn.records_of(node.node)?
+                };
+                let own = records.iter().find(|record| record.scope == node.scope);
+                let state = match own {
+                    Some(record) if node.state.is_live() && !node.scope.is_root() => {
+                        record.view.state
+                    }
+                    _ => node.state,
+                };
+                let counted = Counted {
+                    kind: node.kind.as_str(),
+                    state: serde_json::to_value(state)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    form: match node.form {
+                        ElementForm::Full => "full",
+                        ElementForm::Gist => "gist",
+                        ElementForm::Stub => "stub",
+                    },
+                    live: node.state != ElementState::Pruned,
+                    flagged: node.flagged || records.iter().any(|record| record.view.flagged),
+                    marked: node.marked || records.iter().any(|record| record.view.marked),
+                };
+                all.add(&counted);
+                if !scopes.none_stored() {
+                    by_scope
+                        .entry(scopes.name_of(node.scope))
+                        .or_default()
+                        .add(&counted);
+                }
+            }
+            let Counts {
+                live,
+                by_kind,
+                by_state,
+                by_form,
+                flagged,
+                marked,
+                ..
+            } = all;
             let turns = count_of(txn.as_ref(), META_TURNS_CLOSED)?;
             let unmeasured = count_of(txn.as_ref(), META_TURNS_UNMEASURED)?;
+            // The measurement health of each seat (section 33.2).
+            let measurement = crate::measure::seat_health(txn.as_ref(), self.env.config)?;
             Ok(json!({
+                "by_scope": by_scope,
+                "layer_entries": txn.count(mem_types::Table::Layer)?,
+                "records": txn.count(mem_types::Table::Record)?,
+                "measurement": measurement,
+                "episodes": crate::episodes::tally(txn.as_ref())?,
                 "elements": nodes.len(),
                 "live": live,
                 "by_kind": by_kind,

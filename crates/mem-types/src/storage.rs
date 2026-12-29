@@ -48,7 +48,7 @@ use crate::element::{ElementNode, ElementVersion};
 use crate::error::StoreResult;
 use crate::ids::{
     ChunkId, DocId, ElementId, NodeId, OccasionId, PassId, PointId, RequestId, RoundId, RoundNo,
-    SessionId, TurnNo,
+    ScopeId, SessionId, TurnNo,
 };
 use crate::meaning::{Calibration, MeaningVector};
 use crate::node::{NodeKind, SituationRow, TriggerRow, TriggerSpec, TriggerType, WeightEntry};
@@ -58,6 +58,7 @@ use crate::records::{
     SessionRow, StoreWide, TurnRow,
 };
 use crate::reference::{ChunkRow, DocumentRow, Holder, WordKind, WordRow};
+use crate::scope::{LayerEntry, RecordRow, ScopeRow, View, ViewWide};
 use serde::{Deserialize, Serialize};
 
 /// The kinds of numbered id a store gives out ([`Store::next_id`]).
@@ -159,11 +160,21 @@ pub enum Table {
     Command,
     /// Committed requests, by `id`.
     Request,
+    /// Scopes, by `id` (section 31.1).
+    Scope,
+    /// Entries of relationship vectors as scopes other than the root hold
+    /// them, by `(owner, scope, target)`.
+    Layer,
+    /// Records of elements in scopes other than the root, by `(node,
+    /// scope)`.
+    Record,
+    /// The values kept by seat, by `seat`.
+    ViewWide,
 }
 
 impl Table {
     /// Every table, in the order an export writes them.
-    pub const ALL: [Table; 25] = [
+    pub const ALL: [Table; 29] = [
         Table::StoreWide,
         Table::Calibration,
         Table::Meta,
@@ -189,6 +200,10 @@ impl Table {
         Table::Exposure,
         Table::Command,
         Table::Request,
+        Table::Scope,
+        Table::Layer,
+        Table::Record,
+        Table::ViewWide,
     ];
 }
 
@@ -252,6 +267,14 @@ pub enum Row {
     Command(CommandRecord),
     /// A committed request.
     Request(RequestRecord),
+    /// A scope.
+    Scope(ScopeRow),
+    /// An entry of a scope.
+    Layer(LayerEntry),
+    /// A record of an element in a scope.
+    Record(RecordRow),
+    /// The values of a seat.
+    ViewWide(ViewWide),
 }
 
 impl Row {
@@ -283,6 +306,10 @@ impl Row {
             Row::Exposure(_) => Table::Exposure,
             Row::Command(_) => Table::Command,
             Row::Request(_) => Table::Request,
+            Row::Scope(_) => Table::Scope,
+            Row::Layer(_) => Table::Layer,
+            Row::Record(_) => Table::Record,
+            Row::ViewWide(_) => Table::ViewWide,
         }
     }
 }
@@ -571,6 +598,59 @@ pub trait Txn {
     /// of the operation itself, so the two commit together or not at all.
     fn put_request(&mut self, row: &RequestRecord) -> StoreResult<()>;
 
+    // ----- scopes (section 31) -----
+
+    /// A scope by id. The root is not stored and is never given.
+    fn scope(&self, id: ScopeId) -> StoreResult<Option<ScopeRow>>;
+    /// A scope by its name.
+    fn scope_by_name(&self, name: &str) -> StoreResult<Option<ScopeRow>>;
+    /// Every stored scope, by `id`.
+    fn scopes(&self) -> StoreResult<Vec<ScopeRow>>;
+    /// Writes a scope.
+    fn put_scope(&mut self, row: &ScopeRow) -> StoreResult<()>;
+    /// The weight one scope other than the root holds for one entry.
+    fn layer(&self, scope: ScopeId, owner: NodeId, target: NodeId) -> StoreResult<Option<f64>>;
+    /// The entries one scope holds for an element, by `target`.
+    fn layer_row(&self, scope: ScopeId, owner: NodeId) -> StoreResult<Vec<LayerEntry>>;
+    /// The entries every scope holds for an element, by `(scope, target)`.
+    fn layers_of(&self, owner: NodeId) -> StoreResult<Vec<LayerEntry>>;
+    /// The entries of every scope that point at a node, by `(scope,
+    /// owner)`, found without reading every row.
+    fn layers_to(&self, target: NodeId) -> StoreResult<Vec<LayerEntry>>;
+    /// Writes one entry of a scope.
+    fn put_layer(&mut self, entry: &LayerEntry) -> StoreResult<()>;
+    /// Deletes every entry every scope holds for an element (an expired
+    /// trace, or an element merged away).
+    fn delete_layers_of(&mut self, owner: NodeId) -> StoreResult<()>;
+    /// The record of an element in a scope other than the root.
+    fn record(&self, scope: ScopeId, node: NodeId) -> StoreResult<Option<RecordRow>>;
+    /// Every record of an element, by `scope`.
+    fn records_of(&self, node: NodeId) -> StoreResult<Vec<RecordRow>>;
+    /// Writes a record.
+    fn put_record(&mut self, row: &RecordRow) -> StoreResult<()>;
+    /// Deletes every record of an element.
+    fn delete_records_of(&mut self, node: NodeId) -> StoreResult<()>;
+    /// The values kept by seat, for a seat other than the root.
+    fn view_wide(&self, seat: ScopeId) -> StoreResult<Option<ViewWide>>;
+    /// Those of every seat that has any, by `seat`.
+    fn view_wides(&self) -> StoreResult<Vec<ViewWide>>;
+    /// Writes the values of a seat.
+    fn put_view_wide(&mut self, row: &ViewWide) -> StoreResult<()>;
+
+    // ----- views (section 31.5) -----
+
+    /// The view this transaction reads through, where it is one of a seat
+    /// other than the root. A backend gives `None`: it stores what the
+    /// root holds and knows no view.
+    fn view(&self) -> Option<&View> {
+        None
+    }
+    /// The transaction underneath a view: the store as it is kept, with no
+    /// sum over scopes. A backend gives itself.
+    fn unviewed(&self) -> &dyn Txn;
+    /// The same, to write through.
+    fn unviewed_mut(&mut self) -> &mut dyn Txn;
+
     // ----- whole tables: export, import, statistics -----
 
     /// How many rows a table holds.
@@ -616,6 +696,10 @@ mod tests {
             Row::Exposure(ExposureRecord::default()),
             Row::Command(CommandRecord::default()),
             Row::Request(RequestRecord::default()),
+            Row::Scope(ScopeRow::default()),
+            Row::Layer(LayerEntry::default()),
+            Row::Record(RecordRow::default()),
+            Row::ViewWide(ViewWide::default()),
         ];
         let tables: Vec<Table> = rows.iter().map(Row::table).collect();
         assert_eq!(tables, Table::ALL, "one row kind per table, in table order");

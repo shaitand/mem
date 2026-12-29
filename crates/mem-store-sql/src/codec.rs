@@ -34,10 +34,11 @@ use crate::driver::{Cols, Value};
 use mem_types::{
     ActionRecord, AttentionReport, Calibration, ChunkId, ChunkRow, CommandRecord, ComponentId,
     ContentHash, DocId, DocumentRow, ElementNode, ElementVectorRow, ElementVersion, ExposureRecord,
-    Holder, MeaningVector, MetaRow, MovingAverage, NodeId, OccasionRecord, PairRow, PassId,
-    PassRow, PointRecord, ReportOwner, ReportRow, RequestId, RequestRecord, RestRow, RoundNo,
-    RoundRow, Row, SessionId, SessionRow, SituationRow, StoreError, StoreResult, StoreWide, Table,
-    TriggerRow, TriggerSpec, TriggerType, TurnNo, TurnRow, WallMs, WeightEntry, WordKind, WordRow,
+    Holder, LayerEntry, MeaningVector, MetaRow, MovingAverage, NodeId, OccasionRecord, PairRow,
+    PassId, PassRow, PointRecord, RecordRow, ReportOwner, ReportRow, RequestId, RequestRecord,
+    RestRow, RoundNo, RoundRow, Row, ScopeId, ScopeRow, SessionId, SessionRow, SituationRow,
+    StackEntry, StoreError, StoreResult, StoreWide, Table, TriggerRow, TriggerSpec, TriggerType,
+    TurnNo, TurnRow, ViewWide, WallMs, WeightEntry, WordKind, WordRow,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -756,7 +757,17 @@ pub(crate) fn pair_from(cols: &dyn Cols) -> StoreResult<PairRow> {
     })
 }
 
-pub(crate) fn session_cells(row: &SessionRow) -> Cells {
+/// The stack of a session as its column holds it: the stack, the one
+/// `scope use` named for the next prompt, and whether the stack is the
+/// session's own. A body written before the last was kept reads as false.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct SessionStack(
+    Vec<StackEntry>,
+    Option<Vec<StackEntry>>,
+    #[serde(default)] bool,
+);
+
+pub(crate) fn session_cells(row: &SessionRow) -> StoreResult<Cells> {
     // Every field is named, so a field added to the row cannot be left out
     // of the table without this ceasing to compile.
     let SessionRow {
@@ -768,8 +779,12 @@ pub(crate) fn session_cells(row: &SessionRow) -> Cells {
         ended,
         last_request,
         working_folder,
+        seat,
+        stack,
+        next_stack,
+        own_stack,
     } = row;
-    vec![
+    Ok(vec![
         text(&id.0),
         bits(*turn_count),
         opt_bits(open_round.map(|round| round.0)),
@@ -778,10 +793,27 @@ pub(crate) fn session_cells(row: &SessionRow) -> Cells {
         flag(*ended),
         bits(last_request.0),
         opt_text(working_folder.as_deref()),
-    ]
+        if seat.is_root() {
+            Owned::Null
+        } else {
+            opt_id(Some(seat.0), "seat")?
+        },
+        if stack.is_empty() && next_stack.is_none() && !own_stack {
+            Owned::Null
+        } else {
+            body(
+                &SessionStack(stack.clone(), next_stack.clone(), *own_stack),
+                "stack of a session",
+            )?
+        },
+    ])
 }
 
 pub(crate) fn session_from(cols: &dyn Cols) -> StoreResult<SessionRow> {
+    let SessionStack(stack, next_stack, own_stack) = match get_opt_text(cols, 9)? {
+        Some(_) => get_body(cols, 9, "stack of a session")?,
+        None => SessionStack(Vec::new(), None, false),
+    };
     Ok(SessionRow {
         id: SessionId(text_at(cols, 0)?.to_owned()),
         turn_count: get_bits(cols, 1)?,
@@ -791,6 +823,13 @@ pub(crate) fn session_from(cols: &dyn Cols) -> StoreResult<SessionRow> {
         ended: get_flag(cols, 5)?,
         last_request: WallMs(get_bits(cols, 6)?),
         working_folder: get_opt_text(cols, 7)?.map(str::to_owned),
+        seat: match opt_int(cols, 8)? {
+            Some(_) => ScopeId(get_id(cols, 8)?),
+            None => ScopeId::ROOT,
+        },
+        stack,
+        next_stack,
+        own_stack,
     })
 }
 
@@ -936,6 +975,59 @@ pub(crate) fn request_from(cols: &dyn Cols) -> StoreResult<RequestRecord> {
     })
 }
 
+pub(crate) fn scope_cells(row: &ScopeRow) -> StoreResult<Cells> {
+    Ok(vec![
+        id(row.id.0, "scope id")?,
+        text(&row.name),
+        body(row, "scope")?,
+    ])
+}
+
+pub(crate) fn scope_from(cols: &dyn Cols) -> StoreResult<ScopeRow> {
+    get_body(cols, 2, "scope")
+}
+
+pub(crate) fn layer_cells(row: &LayerEntry) -> StoreResult<Cells> {
+    Ok(vec![
+        id(row.owner.0, "owner of an entry")?,
+        id(row.scope.0, "scope of an entry")?,
+        id(row.target.0, "target of an entry")?,
+        real(row.weight, "weight of an entry of a scope")?,
+    ])
+}
+
+pub(crate) fn layer_from(cols: &dyn Cols) -> StoreResult<LayerEntry> {
+    Ok(LayerEntry {
+        owner: NodeId(get_id(cols, 0)?),
+        scope: ScopeId(get_id(cols, 1)?),
+        target: NodeId(get_id(cols, 2)?),
+        weight: get_real(cols, 3)?,
+    })
+}
+
+pub(crate) fn record_cells(row: &RecordRow) -> StoreResult<Cells> {
+    Ok(vec![
+        id(row.node.0, "node of a record")?,
+        id(row.scope.0, "scope of a record")?,
+        body(row, "record of a scope")?,
+    ])
+}
+
+pub(crate) fn record_from(cols: &dyn Cols) -> StoreResult<RecordRow> {
+    get_body(cols, 2, "record of a scope")
+}
+
+pub(crate) fn view_wide_cells(row: &ViewWide) -> StoreResult<Cells> {
+    Ok(vec![
+        id(row.seat.0, "seat")?,
+        body(row, "values of a seat")?,
+    ])
+}
+
+pub(crate) fn view_wide_from(cols: &dyn Cols) -> StoreResult<ViewWide> {
+    get_body(cols, 1, "values of a seat")
+}
+
 // ---------------------------------------------------------------------
 // Any row.
 // ---------------------------------------------------------------------
@@ -956,7 +1048,7 @@ pub(crate) fn cells(row: &Row) -> StoreResult<Cells> {
         Row::Chunk(r) => chunk_cells(r),
         Row::Word(r) => word_cells(r),
         Row::Pair(r) => pair_cells(r),
-        Row::Session(r) => Ok(session_cells(r)),
+        Row::Session(r) => session_cells(r),
         Row::Turn(r) => turn_cells(r),
         Row::Action(r) => action_cells(r),
         Row::Point(r) => point_cells(r),
@@ -968,6 +1060,10 @@ pub(crate) fn cells(row: &Row) -> StoreResult<Cells> {
         Row::Exposure(r) => exposure_cells(r),
         Row::Command(r) => command_cells(r),
         Row::Request(r) => Ok(request_cells(r)),
+        Row::Scope(r) => scope_cells(r),
+        Row::Layer(r) => layer_cells(r),
+        Row::Record(r) => record_cells(r),
+        Row::ViewWide(r) => view_wide_cells(r),
     }
 }
 
@@ -999,6 +1095,10 @@ pub(crate) fn row_from(table: Table, cols: &dyn Cols) -> StoreResult<Row> {
         Table::Exposure => Row::Exposure(exposure_from(cols)?),
         Table::Command => Row::Command(command_from(cols)?),
         Table::Request => Row::Request(request_from(cols)?),
+        Table::Scope => Row::Scope(scope_from(cols)?),
+        Table::Layer => Row::Layer(layer_from(cols)?),
+        Table::Record => Row::Record(record_from(cols)?),
+        Table::ViewWide => Row::ViewWide(view_wide_from(cols)?),
     })
 }
 
@@ -1055,6 +1155,50 @@ mod tests {
                 .map(Owned::as_value)
                 .ok_or_else(|| StoreError::Corrupt(format!("no column {index}")))
         }
+    }
+
+    #[test]
+    fn r31_2_a_session_keeps_its_stack_and_one_stored_before_the_stack_was_its_own_reads() {
+        let entry = StackEntry {
+            scope: ScopeId(4),
+            mode: Some(mem_types::ScopeMode::Weights),
+        };
+        let row = SessionRow {
+            id: SessionId("s".to_owned()),
+            seat: ScopeId(7),
+            stack: vec![entry],
+            next_stack: Some(vec![entry]),
+            own_stack: true,
+            ..SessionRow::default()
+        };
+        let cells = session_cells(&row).unwrap();
+        assert_eq!(session_from(&Stored(cells.clone())).unwrap(), row);
+        // A body of two parts, as it was written before a session could
+        // hold its stack as its own.
+        let Owned::Text(line) = &cells[9] else {
+            panic!("the stack is a body");
+        };
+        let old = line
+            .strip_suffix(",true]")
+            .expect("the last part")
+            .to_owned()
+            + "]";
+        let mut before = cells;
+        before[9] = Owned::Text(old);
+        let read = session_from(&Stored(before)).unwrap();
+        assert!(!read.own_stack);
+        assert_eq!(
+            (read.stack, read.next_stack),
+            (row.stack.clone(), row.next_stack.clone())
+        );
+        // A session in the root with no stack keeps the column empty.
+        let plain = SessionRow {
+            id: SessionId("p".to_owned()),
+            ..SessionRow::default()
+        };
+        let cells = session_cells(&plain).unwrap();
+        assert!(matches!(cells[9], Owned::Null));
+        assert_eq!(session_from(&Stored(cells)).unwrap(), plain);
     }
 
     #[test]

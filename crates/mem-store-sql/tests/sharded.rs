@@ -8,9 +8,10 @@
 mod common;
 
 use common::{TempDir, TempSharded, options, run_until_committed};
-use mem_store_sql::{ShardedStore, shard_paths};
-use mem_types::{Row, Store, StoreSyncSetting, Table};
+use mem_store_sql::{ShardedStore, SqlOptions, shard_paths};
+use mem_types::{Row, Store, StoreError, StoreSyncSetting, Table};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod four_shards_sync_full {
@@ -179,7 +180,20 @@ fn child_commits_over_several_shards_until_killed() {
                 .expect("put");
         }
         txn.commit().expect("commit");
+        if group == UNDER_WAY {
+            // Says that it is committing, so that the kill falls among
+            // commits however long this machine took to get here.
+            std::fs::write(under_way(Path::new(&dir), &round), "").expect("the note");
+        }
     }
+}
+
+/// How many groups a child commits before it says it is under way.
+const UNDER_WAY: u64 = 2;
+
+/// The file by which the child of one round says it is under way.
+fn under_way(dir: &Path, round: &str) -> PathBuf {
+    dir.join(format!("under-way-{round}"))
 }
 
 /// A process is killed again and again while it commits over several
@@ -204,7 +218,23 @@ fn r22_2_a_killed_process_leaves_every_commit_whole_or_absent() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("the child starts");
-        std::thread::sleep(Duration::from_millis(350 + 41 * round as u64));
+        // Killed once it is committing, at a moment that differs from
+        // round to round. How long a child takes to get that far belongs
+        // to the machine and is not what is tested.
+        let note = under_way(dir.path(), &round.to_string());
+        let until = Instant::now() + Duration::from_secs(120);
+        while !note.exists() {
+            assert!(
+                child.try_wait().expect("the child is asked").is_none(),
+                "the child of round {round} ended before it was killed"
+            );
+            assert!(
+                Instant::now() < until,
+                "the child of round {round} never got under way"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(17 * round as u64));
         child.kill().expect("the child is killed");
         child.wait().expect("the child ends");
 
@@ -286,4 +316,62 @@ fn r22_2_a_process_killed_while_it_makes_the_store_leaves_one_that_opens() {
             Vec::<String>::new()
         );
     }
+}
+
+/// A writer in the way that is slow is not a writer that is gone: an
+/// operation run again that is not given its turn in time has lost a
+/// conflict once more, and the run after it asks for the same turn before
+/// anything else.
+#[test]
+fn r22_2_an_operation_run_again_that_is_not_given_its_turn_in_time_asks_for_it_again() {
+    let dir = TempDir::new("slow-line");
+    let options = SqlOptions {
+        writer_wait: Duration::from_millis(150),
+        ..options(StoreSyncSetting::Normal)
+    };
+    let store = ShardedStore::open(&shard_paths(dir.path(), 4), &options).expect("a new store");
+    run_until_committed(&store, &|txn| txn.put_meta("counter", "0"));
+    let turns = || -> u64 { store.stats().iter().map(|shard| shard.writer_turns).sum() };
+    std::thread::scope(|scope| {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = &store;
+        let holder = scope.spawn(move || {
+            // Every turn, so that whichever shard holds the row is held.
+            let mut holder = store.begin_write().expect("every turn to write");
+            holder.put_meta("held", "1").expect("a write");
+            held.send(()).expect("the test listens");
+            let _ = released.recv_timeout(Duration::from_secs(120));
+            holder.commit().expect("the slow writer commits");
+        });
+        is_held.recv().expect("the slow writer holds the turns");
+
+        // The first run reads, asks for its turn, and is not given it.
+        let mut first = store.begin().expect("a transaction");
+        let read = number(first.meta("counter").expect("a read"));
+        assert_eq!(
+            first.put_meta("counter", &(read + 1).to_string()),
+            Err(StoreError::Conflict)
+        );
+        first.roll_back().expect("rolled back");
+        // Run again, it asks for that turn first and is not given it; and
+        // again, for as long as the writer in the way holds it.
+        assert_eq!(store.begin().err(), Some(StoreError::Conflict));
+        assert_eq!(store.begin().err(), Some(StoreError::Conflict));
+
+        release.send(()).expect("the slow writer listens");
+        holder.join().expect("the slow writer");
+        // The run after that still asks first: it holds its turn before it
+        // has read or written anything, so it cannot lose a conflict there.
+        let before = turns();
+        let mut last = store.begin().expect("a transaction with its turn");
+        assert_eq!(turns(), before + 1);
+        let read = number(last.meta("counter").expect("a read"));
+        last.put_meta("counter", &(read + 1).to_string())
+            .expect("a write");
+        last.commit().expect("committed");
+    });
+    let after = store.begin_read().expect("a reader");
+    assert_eq!(number(after.meta("counter").expect("a read")), 1);
+    assert_eq!(after.meta("held").expect("a read").as_deref(), Some("1"));
 }

@@ -34,7 +34,7 @@ use mem_types::{IdKind, StoreError, StoreResult, Table};
 
 /// The schema version this program writes and reads. A file with a higher
 /// one is not opened (section 22.1, rule 10).
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 
 /// The format marker written into every store file.
 pub(crate) const FORMAT: &str = "mem-store";
@@ -132,7 +132,7 @@ const BYTES: &str = "BLOB NOT NULL";
 const BYTES_OR_NONE: &str = "BLOB";
 
 /// Every table, in the order of `Table::ALL`.
-pub(crate) static TABLES: [TableDef; 25] = [
+pub(crate) static TABLES: [TableDef; 29] = [
     TableDef {
         table: Table::StoreWide,
         name: "store_wide",
@@ -299,6 +299,8 @@ pub(crate) static TABLES: [TableDef; 25] = [
             col("ended", INT),
             col("last_request", INT),
             col("working_folder", TEXT_OR_NONE),
+            col("seat", INT_OR_NONE),
+            col("stack", TEXT_OR_NONE),
         ],
         key: &["id"],
         indexes: &[],
@@ -411,6 +413,39 @@ pub(crate) static TABLES: [TableDef; 25] = [
         key: &["id"],
         indexes: &[],
     },
+    TableDef {
+        table: Table::Scope,
+        name: "scopes",
+        columns: &[col("id", INT), col("name", TEXT), col("body", TEXT)],
+        key: &["id"],
+        indexes: &[unique("scopes_by_name", &["name"])],
+    },
+    TableDef {
+        table: Table::Layer,
+        name: "layers",
+        columns: &[
+            col("owner", INT),
+            col("scope", INT),
+            col("target", INT),
+            col("weight", REAL),
+        ],
+        key: &["owner", "scope", "target"],
+        indexes: &[index("layers_by_target", &["target", "scope", "owner"])],
+    },
+    TableDef {
+        table: Table::Record,
+        name: "records",
+        columns: &[col("node", INT), col("scope", INT), col("body", TEXT)],
+        key: &["node", "scope"],
+        indexes: &[],
+    },
+    TableDef {
+        table: Table::ViewWide,
+        name: "view_wides",
+        columns: &[col("seat", INT), col("body", TEXT)],
+        key: &["seat"],
+        indexes: &[],
+    },
 ];
 
 /// The place of a table in [`TABLES`] and in `Table::ALL`.
@@ -441,6 +476,10 @@ pub(crate) fn position(table: Table) -> usize {
         Table::Exposure => 22,
         Table::Command => 23,
         Table::Request => 24,
+        Table::Scope => 25,
+        Table::Layer => 26,
+        Table::Record => 27,
+        Table::ViewWide => 28,
     }
 }
 
@@ -519,12 +558,47 @@ pub(crate) struct SchemaPlan {
     pub migrations: &'static [Migration],
 }
 
-/// The plan of this program. Version 1 is the first, so there is no step
-/// yet; the next version adds its step here.
+/// The tables version 2 added: scopes, and what each scope holds (section
+/// 31.4).
+const ADDED_IN_2: [Table; 4] = [Table::Scope, Table::Layer, Table::Record, Table::ViewWide];
+
+/// The statements that bring a store of version 1 to version 2: the four
+/// tables of scopes, and the seat and stack of a session. Nothing that a
+/// version 1 store holds is rewritten: it is the record of the root scope
+/// and the view of the root seat, as it stands (section 31.12, rule 21).
+pub(crate) fn script_1_to_2() -> String {
+    let mut out = String::new();
+    for table in ADDED_IN_2 {
+        create_table(def(table), &mut out);
+    }
+    let sessions = def(Table::Session).name;
+    for column in ["seat", "stack"] {
+        let decl = def(Table::Session)
+            .columns
+            .iter()
+            .find(|c| c.name == column)
+            .map_or("", |c| c.decl);
+        out.push_str(&format!(
+            "ALTER TABLE {sessions} ADD COLUMN {column} {decl};\n"
+        ));
+    }
+    out
+}
+
+fn from_1_to_2(conn: &mut dyn Conn) -> StoreResult<()> {
+    conn.run_script(&script_1_to_2())
+}
+
+/// The plan of this program: version 2, reached from version 1 by one
+/// step. The next version adds its step here.
 pub(crate) static PLAN: SchemaPlan = SchemaPlan {
     current: SCHEMA_VERSION,
     create: create_current,
-    migrations: &[],
+    migrations: &[Migration {
+        from: 1,
+        to: 2,
+        run: from_1_to_2,
+    }],
 };
 
 /// What a store file says about itself.
@@ -678,7 +752,7 @@ mod tests {
         let mut names: Vec<&str> = TABLES.iter().map(|def| def.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 25, "every table has a name of its own");
+        assert_eq!(names.len(), 29, "every table has a name of its own");
     }
 
     #[test]
@@ -731,7 +805,7 @@ mod tests {
         ] {
             assert!(!script.contains(unwanted), "{unwanted}");
         }
-        assert_eq!(script.matches("CREATE TABLE").count(), 26);
+        assert_eq!(script.matches("CREATE TABLE").count(), 30);
     }
 
     #[test]

@@ -679,3 +679,49 @@ fn r30_5_two_hooks_at_once_leave_one_whole_state() {
             .replies()
     );
 }
+
+#[test]
+fn r22_4_a_reading_with_a_limit_sees_the_transcript_as_it_was_at_that_length() {
+    let dir = folder("limit");
+    let (transcript, state) = (dir.join("t.jsonl"), dir.join("state.json"));
+    let first = first_part();
+    let second = second_part();
+    append(&transcript, first.as_str());
+    append(&transcript, second.as_str());
+    let at_event = first.len() as u64;
+
+    // The event is taken up after the transcript has grown: the reading
+    // stops where the transcript ended when the event happened.
+    let mut reader = open(&transcript, &state);
+    let read = reader.advance_within(Some(at_event)).unwrap();
+    assert_eq!(read.bytes, at_event);
+    assert_eq!(read.last_reply, 1);
+    assert!(!read.partial_line);
+    assert_eq!(reader.begin_turn(), 2);
+    reader.save().unwrap();
+
+    // A limit inside a line leaves that line as one still being written.
+    let mut cut = open(&transcript, &dir.join("cut.json"));
+    let read = cut.advance_within(Some(at_event + 7)).unwrap();
+    assert_eq!(read.bytes, at_event);
+    assert_eq!(read.last_reply, 1);
+
+    // The next hook reads on from the limit, to the end.
+    let mut next = open(&transcript, &state);
+    let read = next.advance().unwrap();
+    assert_eq!(read.bytes, second.len() as u64);
+    assert_eq!(read.last_reply, 2);
+    assert!(!read.restarted);
+    next.save().unwrap();
+
+    // A reader that is already past the limit reads the file again from
+    // its start, up to the limit; a limit past the end is the end.
+    let mut back = open(&transcript, &state);
+    let read = back.advance_within(Some(at_event)).unwrap();
+    assert!(read.restarted);
+    assert_eq!(read.last_reply, 1);
+    let mut whole = open(&transcript, &dir.join("whole.json"));
+    let read = whole.advance_within(Some(u64::MAX)).unwrap();
+    assert_eq!(read.bytes, (first.len() + second.len()) as u64);
+    assert_eq!(read.last_reply, 2);
+}

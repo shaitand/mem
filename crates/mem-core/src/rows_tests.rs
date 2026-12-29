@@ -178,9 +178,31 @@ fn r16_in_work_is_prune_weight_below_f_work_times_h() {
 fn r8_8_an_element_is_recent_while_recent_from_is_at_least_now_less_recent() {
     let config = Config::default();
     let recent = config.recent;
-    assert!(is_recent(RoundNo(10), RoundNo(10), &config));
-    assert!(is_recent(RoundNo(10), RoundNo(10 + recent), &config));
-    assert!(!is_recent(RoundNo(10), RoundNo(11 + recent), &config));
+    let node = ElementNode {
+        recent_from: RoundNo(10),
+        ..ElementNode::default()
+    };
+    assert!(is_recent(&node, RoundNo(10), &config));
+    assert!(is_recent(&node, RoundNo(10 + recent), &config));
+    assert!(!is_recent(&node, RoundNo(11 + recent), &config));
+}
+
+#[test]
+fn r31_4_an_element_a_seat_has_never_met_is_not_recent_there() {
+    // A seat with no record of an element has no round to count from:
+    // round 0 would read as recent while the store is young.
+    let config = Config::default();
+    let node = ElementNode {
+        recent_from: RoundNo(0),
+        unseen: true,
+        ..ElementNode::default()
+    };
+    assert!(!is_recent(&node, RoundNo(1), &config));
+    let met = ElementNode {
+        unseen: false,
+        ..node
+    };
+    assert!(is_recent(&met, RoundNo(1), &config));
 }
 
 #[test]

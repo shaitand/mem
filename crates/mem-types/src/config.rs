@@ -299,6 +299,10 @@ macro_rules! chosen_values {
             /// The tools whose argument text `command_ran` reads
             /// (section 12).
             pub command_tools: Vec<String>,
+            /// What a prompt begins with when it is a notice and not the
+            /// user speaking, beside the blocks the packaged harness
+            /// makes (section 11, "Share").
+            pub notice_prefixes: Vec<String>,
             /// The meaning component (section 6.1).
             pub meaning: MeaningSetting,
             /// The attention method (section 11).
@@ -338,6 +342,7 @@ macro_rules! chosen_values {
                     context_strip: Vec::new(),
                     path_args,
                     command_tools: vec!["Bash".to_owned(), "PowerShell".to_owned()],
+                    notice_prefixes: Vec::new(),
                     meaning: MeaningSetting::default(),
                     attention_method: AttentionSetting::default(),
                     reports: ReportsSetting::default(),
@@ -416,6 +421,15 @@ chosen_values! {
     lease: u64 = 5, [at_least(1.0), open()];
     /// `REST`: longest rest, in turns of the session.
     rest: u64 = 5, [at_least(1.0), open()];
+    /// `NA_FADE`: answers of `not_applicable` one after the other at which
+    /// the memory says to decide about fading the element.
+    na_fade: u64 = 3, [at_least(1.0), open()];
+    /// `BATCH`: elements answered by one response at which the answers
+    /// are looked back at as a batch.
+    batch: u64 = 3, [at_least(2.0), open()];
+    /// `LOOK_BACK`: the most answers shown to look back at before a
+    /// rating.
+    look_back: u64 = 6, [at_least(1.0), open()];
     /// `RECENT`: how many rounds "attended very recently" lasts.
     recent: u64 = 3, [at_least(0.0), open()];
 
@@ -570,6 +584,20 @@ chosen_values! {
     req_max: u64 = 1024 * 1024, [at_least(1.0), open()];
     /// `REGEX_MAX`: longest regex of a `check`, in characters.
     regex_max: u64 = 500, [at_least(1.0), open()];
+    /// `SCOPE_NAME_MAX`: longest name of a scope, in characters (section
+    /// 31.1).
+    scope_name_max: u64 = 64, [at_least(1.0), open()];
+    /// `STACK_MAX`: how many scopes a session may name (section 31.2).
+    stack_max: u64 = 4, [at_least(1.0), open()];
+    /// `SCOPE_K`: how many near siblings of a named scope lend to it; 0
+    /// turns lending off (section 31.7).
+    scope_k: u64 = 3, [at_least(0.0), open()];
+    /// `HEALTH_WIN`: how many closed turns of a seat `stats` and `health`
+    /// look back over (section 33.2).
+    health_win: u64 = 100, [at_least(1.0), open()];
+    /// `UNMEASURED_WARN`: the share of unmeasured turns that brings the
+    /// warning of section 33.2.
+    unmeasured_warn: f64 = 0.5, [at_least(0.0), at_most(1.0)];
 
     // Store and program.
 
@@ -734,6 +762,9 @@ impl Config {
         if empty_text(&self.command_tools) {
             wrong("command_tools", "a tool name is empty text");
         }
+        if empty_text(&self.notice_prefixes) {
+            wrong("notice_prefixes", "a prefix is empty text");
+        }
         for (tool, names) in &self.path_args {
             if tool.trim().is_empty() || empty_text(names) {
                 wrong("path_args", "a tool name or an argument name is empty text");
@@ -786,6 +817,9 @@ mod tests {
         ("t_calls", 30.0),
         ("rate_win", 50.0),
         ("r_max", 3.0),
+        ("na_fade", 3.0),
+        ("batch", 3.0),
+        ("look_back", 6.0),
         ("lease", 5.0),
         ("rest", 5.0),
         ("recent", 3.0),
@@ -849,6 +883,11 @@ mod tests {
         ("doc_max", 10_485_760.0),
         ("req_max", 1_048_576.0),
         ("regex_max", 500.0),
+        ("scope_name_max", 64.0),
+        ("stack_max", 4.0),
+        ("scope_k", 3.0),
+        ("health_win", 100.0),
+        ("unmeasured_warn", 0.5),
         ("store_retry", 8.0),
         ("store_shards", 4.0),
         ("store_batch", 200.0),

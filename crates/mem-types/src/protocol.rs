@@ -15,8 +15,78 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The version of the protocol this program speaks; checked at connect
-/// (section 22.3).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// (section 22.3). It rises whenever a store process of the program
+/// before could not serve a client of this one: 2 with the operations and
+/// arguments of sections 31 to 33. A client that meets a store process of
+/// another version has it replaced, so a program put in place of an older
+/// one never talks to what the older one left running. Where the version
+/// did not rise, the client goes by the program the store process names
+/// ([`older_program`]).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// The oldest version a store process of this program still serves. A
+/// client of the program before that is still running when the program is
+/// replaced (the tool server of a session under way) goes on working:
+/// every request of version 1 means the same in version 2.
+pub const OLDEST_PROTOCOL: u32 = 1;
+
+/// Whether a store process of this program serves a client of version
+/// `v`.
+pub fn speaks(v: u64) -> bool {
+    (u64::from(OLDEST_PROTOCOL)..=u64::from(PROTOCOL_VERSION)).contains(&v)
+}
+
+/// What a store process answers to a greeting that names version `v`:
+/// that version where it speaks it, and otherwise its own, which tells
+/// the client that the two do not match.
+pub fn greeting_answer(v: Option<u64>) -> u64 {
+    match v {
+        Some(v) if speaks(v) => v,
+        _ => u64::from(PROTOCOL_VERSION),
+    }
+}
+
+/// The version of this program, as its package names it. A store process
+/// says it in its answer to a greeting (section 22.3).
+pub const PROGRAM: &str = env!("CARGO_PKG_VERSION");
+
+/// The three numbers of a program version: `0.2.2` is `[0, 2, 2]`. Each
+/// is written in digits alone. What follows the third number is not read,
+/// so a version and a pre-release of it count as the same program.
+pub fn program_numbers(version: &str) -> Option<[u64; 3]> {
+    fn number(digits: &str) -> Option<u64> {
+        (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| digits.parse().ok())
+            .flatten()
+    }
+    let mut parts = version.splitn(3, '.');
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    let rest = parts.next()?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let patch = number(&rest[..digits])?;
+    Some([major, minor, patch])
+}
+
+/// Whether the store process that answered a greeting is of an older
+/// program than `mine`, given the `program` of its answer. A store process
+/// that names no program is of one from before programs were named, older
+/// than any that does. A name that cannot be read is not called older:
+/// what is not understood is left running.
+pub fn older_program(theirs: Option<&Value>, mine: &str) -> bool {
+    let Some(mine) = program_numbers(mine) else {
+        return false;
+    };
+    match theirs {
+        None => true,
+        Some(theirs) => theirs
+            .as_str()
+            .and_then(program_numbers)
+            .is_some_and(|theirs| theirs < mine),
+    }
+}
 
 /// A request: `{v, id, session, step, call_id, op, args}` (section 30.1).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -94,9 +164,13 @@ impl Reply {
     /// the store that has none gives `None`: section 30.1 has no code for
     /// it, and the caller decides what the client is told.
     pub fn of_error(id: RequestId, error: &MemError) -> Option<Self> {
-        error
-            .code()
-            .map(|code| Reply::failed(id, code, error.to_string()))
+        // The code has a field of its own in the reply: the message is
+        // what was refused, without the code written in front of it.
+        let message = match error {
+            MemError::Refused { message, .. } => message.clone(),
+            MemError::Store(store) => store.to_string(),
+        };
+        error.code().map(|code| Reply::failed(id, code, message))
     }
 
     /// Whether the request was applied.
@@ -188,10 +262,18 @@ pub enum Operation {
     Pending,
     /// `rate`: the rating of a round (section 14).
     Rate,
+    /// `amend`: the judgment of an answer looked back at (section 14.1).
+    Amend,
     /// `index`: a document into reference chunks (section 18).
     Index,
     /// `idle`: the idle pass (section 17).
     Idle,
+    /// `scope` (section 31.10).
+    Scope,
+    /// `merge` (section 32.4).
+    Merge,
+    /// `why` (section 33.1).
+    Why,
     /// `open-turn`.
     OpenTurn,
     /// `point`: a prompt point or an action point (section 9).
@@ -226,7 +308,7 @@ pub enum Operation {
 
 impl Operation {
     /// Every operation, in the order of section 30.3.
-    pub const ALL: [Operation; 26] = [
+    pub const ALL: [Operation; 30] = [
         Operation::Write,
         Operation::Look,
         Operation::Search,
@@ -236,8 +318,12 @@ impl Operation {
         Operation::List,
         Operation::Pending,
         Operation::Rate,
+        Operation::Amend,
         Operation::Index,
         Operation::Idle,
+        Operation::Scope,
+        Operation::Merge,
+        Operation::Why,
         Operation::OpenTurn,
         Operation::Point,
         Operation::Shown,
@@ -268,8 +354,12 @@ impl Operation {
             Operation::List => "list",
             Operation::Pending => "pending",
             Operation::Rate => "rate",
+            Operation::Amend => "amend",
             Operation::Index => "index",
             Operation::Idle => "idle",
+            Operation::Scope => "scope",
+            Operation::Merge => "merge",
+            Operation::Why => "why",
             Operation::OpenTurn => "open-turn",
             Operation::Point => "point",
             Operation::Shown => "shown",
@@ -306,8 +396,12 @@ impl Operation {
             | Operation::List
             | Operation::Pending
             | Operation::Rate
+            | Operation::Amend
             | Operation::Index
-            | Operation::Idle => Audience::Model,
+            | Operation::Idle
+            | Operation::Scope
+            | Operation::Merge
+            | Operation::Why => Audience::Model,
             Operation::OpenTurn
             | Operation::Point
             | Operation::Shown
@@ -347,7 +441,7 @@ mod tests {
 
     #[test]
     fn r30_1_2_a_request_is_one_object_with_the_seven_fields() {
-        let line = r#"{"v":1,"id":"r-9","session":"s1","step":4,"call_id":"toolu_1","op":"respond","args":{"id":"e12","response":"used"}}"#;
+        let line = r#"{"v":2,"id":"r-9","session":"s1","step":4,"call_id":"toolu_1","op":"respond","args":{"id":"e12","response":"used"}}"#;
         let request: Request = serde_json::from_str(line).unwrap();
         assert_eq!(request.v, PROTOCOL_VERSION);
         assert_eq!(request.id, RequestId::from("r-9"));
@@ -361,12 +455,12 @@ mod tests {
         assert_eq!(again, line);
         assert!(!again.contains('\n'));
         // A request need have no session, step, call id or arguments.
-        let bare: Request = serde_json::from_str(r#"{"v":1,"id":"r-1","op":"stats"}"#).unwrap();
+        let bare: Request = serde_json::from_str(r#"{"v":2,"id":"r-1","op":"stats"}"#).unwrap();
         assert_eq!((bare.session, bare.step, bare.call_id), (None, None, None));
         assert_eq!(bare.args, Value::Null);
         // One with no id or no operation is not a request.
-        assert!(serde_json::from_str::<Request>(r#"{"v":1,"op":"stats"}"#).is_err());
-        assert!(serde_json::from_str::<Request>(r#"{"v":1,"id":"r-1"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"v":2,"op":"stats"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"v":2,"id":"r-1"}"#).is_err());
     }
 
     #[test]
@@ -403,6 +497,74 @@ mod tests {
     }
 
     #[test]
+    fn r22_3_a_store_process_serves_its_own_version_and_the_one_before() {
+        assert!(speaks(u64::from(PROTOCOL_VERSION)));
+        assert!(speaks(u64::from(OLDEST_PROTOCOL)));
+        assert!(!speaks(0));
+        assert!(!speaks(u64::from(PROTOCOL_VERSION) + 1));
+        // A client is answered in its own version where that is spoken,
+        // so it does not take the store process for another program's.
+        assert_eq!(greeting_answer(Some(1)), 1);
+        assert_eq!(greeting_answer(Some(2)), 2);
+        // Any other greeting is answered with this program's version,
+        // which the client sees is not its own.
+        assert_eq!(greeting_answer(Some(99)), u64::from(PROTOCOL_VERSION));
+        assert_eq!(greeting_answer(None), u64::from(PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn r22_3_a_store_process_of_an_older_program_is_told_from_one_as_new_or_newer() {
+        use serde_json::json;
+        assert_eq!(program_numbers("0.2.2"), Some([0, 2, 2]));
+        assert_eq!(program_numbers("1.10.3-rc.1"), Some([1, 10, 3]));
+        assert_eq!(program_numbers("1.10.3+build.7"), Some([1, 10, 3]));
+        assert_eq!(program_numbers("1.2.3.4"), Some([1, 2, 3]));
+        for bad in [
+            "",
+            "1",
+            "1.2",
+            "1.2.",
+            "1.2.x",
+            "a.b.c",
+            "1..3",
+            "-1.2.3",
+            "+1.2.3",
+            "1.+2.3",
+            "1.2.+3",
+            " 1.2.3",
+            "1. 2.3",
+            "99999999999999999999.0.0",
+            "0.0.99999999999999999999",
+            "１.2.3",
+        ] {
+            assert_eq!(program_numbers(bad), None, "{bad}");
+        }
+        // The program of this build is one that can be read.
+        assert!(program_numbers(PROGRAM).is_some(), "{PROGRAM}");
+
+        // Older by any of the three numbers, compared as numbers.
+        for older in ["0.2.1", "0.1.9", "0.2.9", "0.9.99"] {
+            assert!(older_program(Some(&json!(older)), "0.10.0"), "{older}");
+        }
+        // The same program, and a newer one, are not.
+        for not_older in ["0.10.0", "0.10.1", "0.11.0", "1.0.0", "0.10.0-rc.1"] {
+            assert!(
+                !older_program(Some(&json!(not_older)), "0.10.0"),
+                "{not_older}"
+            );
+        }
+        // One that names no program is from before programs were named.
+        assert!(older_program(None, "0.2.2"));
+        // A name that cannot be read is left alone, whatever its shape.
+        for unread in [json!("soon"), json!(3), json!(null), json!(["0.1.0"])] {
+            assert!(!older_program(Some(&unread), "0.2.2"), "{unread}");
+        }
+        // A program that cannot read its own name takes over from nobody.
+        assert!(!older_program(None, "unnamed"));
+        assert!(!older_program(Some(&json!("0.0.1")), "unnamed"));
+    }
+
+    #[test]
     fn r30_1_13_an_error_with_a_code_becomes_a_failed_reply() {
         let id = RequestId::from("r-1");
         let refused = MemError::refused(ErrorCode::UnknownId, "no element e99");
@@ -411,7 +573,7 @@ mod tests {
             reply.outcome,
             Outcome::Failed(ReplyError {
                 code: ErrorCode::UnknownId,
-                message: refused.to_string(),
+                message: "no element e99".to_owned(),
             })
         );
         // Retries that ran out are the code `conflict`.
@@ -462,8 +624,12 @@ mod tests {
                 "mem_list",
                 "mem_pending",
                 "mem_rate",
+                "mem_amend",
                 "mem_index",
-                "mem_idle"
+                "mem_idle",
+                "mem_scope",
+                "mem_merge",
+                "mem_why"
             ]
         );
         assert_eq!(Operation::OpenTurn.audience(), Audience::Harness);

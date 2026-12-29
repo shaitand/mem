@@ -303,3 +303,113 @@ fn r22_2_a_store_left_half_made_is_finished_at_the_next_open() {
     store.close().expect("close");
     ShardedStore::open(&paths, &without_create).expect("a made store opens");
 }
+
+#[test]
+fn r22_2_an_id_is_taken_without_standing_in_the_line_of_a_lower_shard_out_of_order() {
+    let dir = TestDir::new("ids-out-of-order");
+    let store = ShardedStore::open(
+        &shard_paths(dir.path(), 4),
+        &SqlOptions {
+            writer_wait: Duration::from_millis(200),
+            ..options()
+        },
+    )
+    .expect("the store opens");
+    let kind = IdKind::Occasion;
+    let low = store.shards[0].shared();
+    // The room for ids on shard 0 is used up: a burst took it, and no
+    // commit there has raised the mark since.
+    while low.ids.give(kind).expect("an id").is_some() {}
+    assert!(low.ids.mark_wanted(kind).is_some());
+    std::thread::scope(|scope| {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = &store;
+        let other = scope.spawn(move || {
+            // Another writer holds the turn on shard 0 and keeps it.
+            let mut txn = SqlTxn::writer(store.shards[0].shared())
+                .map_err(writer_error)
+                .expect("the turn on shard 0");
+            txn.put_meta("other", "1").expect("a write");
+            held.send(()).expect("the test listens");
+            let _ = released.recv_timeout(Duration::from_secs(120));
+            Box::new(txn).commit().expect("committed");
+        });
+        is_held.recv().expect("shard 0 is held");
+        // This thread holds the turn on shard 3 and takes an id. It does
+        // not wait in the line of shard 0, where the writer ahead could be
+        // waiting for shard 3: the id comes at once, from above the mark.
+        let mine = SqlTxn::writer(store.shards[3].shared())
+            .map_err(writer_error)
+            .expect("the turn on shard 3");
+        let asked = std::time::Instant::now();
+        let gave_up = low.queue.stats().gave_up;
+        let id = store.next_id(kind).expect("an id without the line");
+        assert!(
+            asked.elapsed() < Duration::from_millis(150),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(
+            low.queue.stats().gave_up,
+            gave_up,
+            "nobody stood in the line"
+        );
+        assert!(id > crate::ids::BLOCK, "{id}");
+        drop(mine);
+        release.send(()).expect("the other writer listens");
+        other.join().expect("the other writer");
+    });
+    // The commit on shard 0 wrote its mark past the id: it has room again,
+    // and no id is given twice.
+    assert!(low.ids.mark_wanted(kind).is_none());
+    assert!(store.next_id(kind).expect("the next id") > crate::ids::BLOCK + 1);
+    // A thread that holds no turn stands in the line as before.
+    while low.ids.give(kind).expect("an id").is_some() {}
+    let turns = low.queue.stats().turns;
+    store
+        .next_id(kind)
+        .expect("an id after the mark was raised");
+    assert_eq!(low.queue.stats().turns, turns + 1);
+}
+
+#[test]
+fn r22_2_an_id_that_waits_too_long_for_its_shards_mark_has_lost_a_conflict() {
+    let dir = TestDir::new("ids-slow-line");
+    let store = ShardedStore::open(
+        &shard_paths(dir.path(), 4),
+        &SqlOptions {
+            writer_wait: Duration::from_millis(100),
+            ..options()
+        },
+    )
+    .expect("the store opens");
+    let kind = IdKind::Point;
+    let low = store.shards[0].shared();
+    while low.ids.give(kind).expect("an id").is_some() {}
+    std::thread::scope(|scope| {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = &store;
+        let other = scope.spawn(move || {
+            let mut txn = SqlTxn::writer(store.shards[0].shared())
+                .map_err(writer_error)
+                .expect("the turn on shard 0");
+            txn.put_meta("other", "1").expect("a write");
+            held.send(()).expect("the test listens");
+            let _ = released.recv_timeout(Duration::from_secs(120));
+            Box::new(txn).commit().expect("committed");
+        });
+        is_held.recv().expect("shard 0 is held");
+        // This thread holds no turn, so it stands in the line of shard 0,
+        // in order. The writer ahead is slow: the wait runs out, which is
+        // a lost conflict and not a failure of the store, so the operation
+        // that wanted the id is run again.
+        let conflicts = low.conflicts.load(Ordering::Relaxed);
+        assert_eq!(store.next_id(kind), Err(StoreError::Conflict));
+        assert_eq!(low.conflicts.load(Ordering::Relaxed), conflicts + 1);
+        release.send(()).expect("the other writer listens");
+        other.join().expect("the other writer");
+    });
+    assert!(store.next_id(kind).expect("an id, the line having moved") > crate::ids::BLOCK);
+}

@@ -22,6 +22,7 @@ use mem_types::{
     SessionRow, SituationRow, StoreError, StoreResult, StoreWide, Table, TriggerRow, TriggerSpec,
     TriggerType, TurnNo, TurnRow, Txn, WeightEntry, WordKind, WordRow,
 };
+use mem_types::{LayerEntry, RecordRow, ScopeId, ScopeRow, ViewWide};
 
 macro_rules! tables {
     ($( $(#[$doc:meta])* $name:ident : $key:ty => $value:ty ; )*) => {
@@ -90,6 +91,12 @@ tables! {
     exposures: ExposureId => ExposureRecord;
     commands: CommandId => CommandRecord;
     requests: RequestId => RequestRecord;
+    scopes: ScopeId => ScopeRow;
+    /// Keyed by `(owner, scope, target)`.
+    layers: (NodeId, ScopeId, NodeId) => f64;
+    /// Keyed by `(node, scope)`.
+    records: (NodeId, ScopeId) => RecordRow;
+    view_wides: ScopeId => ViewWide;
 
     // Lookups by something other than the key.
     /// `(target, owner)`: section 22.1, rule 11.
@@ -112,6 +119,9 @@ tables! {
     exposures_by_turn: (TurnNo, ExposureId) => ();
     commands_by_turn: (TurnNo, CommandId) => ();
     commands_by_pass: (PassId, CommandId) => ();
+    scope_by_name: String => ScopeId;
+    /// `(target, scope, owner)`.
+    layers_by_target: (NodeId, ScopeId, NodeId) => ();
 }
 
 impl Committed {
@@ -923,6 +933,169 @@ impl Txn for MemTxn<'_> {
         Ok(())
     }
 
+    // ----- scopes -----
+
+    fn scope(&self, id: ScopeId) -> StoreResult<Option<ScopeRow>> {
+        Ok(self.w.scopes.get(&id).cloned())
+    }
+
+    fn scope_by_name(&self, name: &str) -> StoreResult<Option<ScopeRow>> {
+        Ok(self
+            .w
+            .scope_by_name
+            .get(&name.to_owned())
+            .and_then(|id| self.w.scopes.get(id))
+            .cloned())
+    }
+
+    fn scopes(&self) -> StoreResult<Vec<ScopeRow>> {
+        Ok(copied(self.w.scopes.iter(), usize::MAX))
+    }
+
+    fn put_scope(&mut self, row: &ScopeRow) -> StoreResult<()> {
+        if let Some(holder) = self.w.scope_by_name.get(&row.name)
+            && *holder != row.id
+        {
+            return Err(StoreError::Constraint(format!(
+                "the scope name {:?} is taken",
+                row.name
+            )));
+        }
+        if let Some(old) = self.w.scopes.get(&row.id).cloned()
+            && old.name != row.name
+        {
+            self.w.scope_by_name.delete(&old.name);
+        }
+        self.w.scope_by_name.put(row.name.clone(), row.id);
+        self.w.scopes.put(row.id, row.clone());
+        Ok(())
+    }
+
+    fn layer(&self, scope: ScopeId, owner: NodeId, target: NodeId) -> StoreResult<Option<f64>> {
+        Ok(self.w.layers.get(&(owner, scope, target)).copied())
+    }
+
+    fn layer_row(&self, scope: ScopeId, owner: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        Ok(self
+            .w
+            .layers
+            .range((owner, scope, NodeId(0))..=(owner, scope, NodeId(u64::MAX)))
+            .map(|((owner, scope, target), weight)| LayerEntry {
+                scope: *scope,
+                owner: *owner,
+                target: *target,
+                weight: *weight,
+            })
+            .collect())
+    }
+
+    fn layers_of(&self, owner: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        Ok(self
+            .w
+            .layers
+            .range((owner, ScopeId(0), NodeId(0))..=(owner, ScopeId(u64::MAX), NodeId(u64::MAX)))
+            .map(|((owner, scope, target), weight)| LayerEntry {
+                scope: *scope,
+                owner: *owner,
+                target: *target,
+                weight: *weight,
+            })
+            .collect())
+    }
+
+    fn layers_to(&self, target: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        Ok(self
+            .w
+            .layers_by_target
+            .range((target, ScopeId(0), NodeId(0))..=(target, ScopeId(u64::MAX), NodeId(u64::MAX)))
+            .filter_map(|((target, scope, owner), ())| {
+                self.w
+                    .layers
+                    .get(&(*owner, *scope, *target))
+                    .map(|weight| LayerEntry {
+                        scope: *scope,
+                        owner: *owner,
+                        target: *target,
+                        weight: *weight,
+                    })
+            })
+            .collect())
+    }
+
+    fn put_layer(&mut self, entry: &LayerEntry) -> StoreResult<()> {
+        self.w
+            .layers
+            .put((entry.owner, entry.scope, entry.target), entry.weight);
+        self.w
+            .layers_by_target
+            .put((entry.target, entry.scope, entry.owner), ());
+        Ok(())
+    }
+
+    fn delete_layers_of(&mut self, owner: NodeId) -> StoreResult<()> {
+        let keys: Vec<(NodeId, ScopeId, NodeId)> = self
+            .w
+            .layers
+            .range((owner, ScopeId(0), NodeId(0))..=(owner, ScopeId(u64::MAX), NodeId(u64::MAX)))
+            .map(|(key, _)| *key)
+            .collect();
+        for (owner, scope, target) in keys {
+            self.w.layers.delete(&(owner, scope, target));
+            self.w.layers_by_target.delete(&(target, scope, owner));
+        }
+        Ok(())
+    }
+
+    fn record(&self, scope: ScopeId, node: NodeId) -> StoreResult<Option<RecordRow>> {
+        Ok(self.w.records.get(&(node, scope)).cloned())
+    }
+
+    fn records_of(&self, node: NodeId) -> StoreResult<Vec<RecordRow>> {
+        Ok(copied(
+            self.w.records.range(span::<NodeId, ScopeId>(node)),
+            usize::MAX,
+        ))
+    }
+
+    fn put_record(&mut self, row: &RecordRow) -> StoreResult<()> {
+        self.w.records.put((row.node, row.scope), row.clone());
+        Ok(())
+    }
+
+    fn delete_records_of(&mut self, node: NodeId) -> StoreResult<()> {
+        let keys: Vec<(NodeId, ScopeId)> = self
+            .w
+            .records
+            .range(span::<NodeId, ScopeId>(node))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            self.w.records.delete(&key);
+        }
+        Ok(())
+    }
+
+    fn view_wide(&self, seat: ScopeId) -> StoreResult<Option<ViewWide>> {
+        Ok(self.w.view_wides.get(&seat).cloned())
+    }
+
+    fn view_wides(&self) -> StoreResult<Vec<ViewWide>> {
+        Ok(copied(self.w.view_wides.iter(), usize::MAX))
+    }
+
+    fn put_view_wide(&mut self, row: &ViewWide) -> StoreResult<()> {
+        self.w.view_wides.put(row.seat, row.clone());
+        Ok(())
+    }
+
+    fn unviewed(&self) -> &dyn Txn {
+        self
+    }
+
+    fn unviewed_mut(&mut self) -> &mut dyn Txn {
+        self
+    }
+
     // ----- whole tables -----
 
     fn count(&self, table: Table) -> StoreResult<u64> {
@@ -952,6 +1125,10 @@ impl Txn for MemTxn<'_> {
             Table::Exposure => self.w.exposures.iter().count(),
             Table::Command => self.w.commands.iter().count(),
             Table::Request => self.w.requests.iter().count(),
+            Table::Scope => self.w.scopes.iter().count(),
+            Table::Layer => self.w.layers.iter().count(),
+            Table::Record => self.w.records.iter().count(),
+            Table::ViewWide => self.w.view_wides.iter().count(),
         };
         // A count of rows held in memory always fits.
         Ok(u64::try_from(rows).unwrap_or(u64::MAX))
@@ -1037,6 +1214,19 @@ impl Txn for MemTxn<'_> {
             Table::Request => page(w.requests.iter(), skip, limit, |_, v| {
                 Row::Request(v.clone())
             }),
+            Table::Scope => page(w.scopes.iter(), skip, limit, |_, v| Row::Scope(v.clone())),
+            Table::Layer => page(w.layers.iter(), skip, limit, |k, v| {
+                Row::Layer(LayerEntry {
+                    owner: k.0,
+                    scope: k.1,
+                    target: k.2,
+                    weight: *v,
+                })
+            }),
+            Table::Record => page(w.records.iter(), skip, limit, |_, v| Row::Record(v.clone())),
+            Table::ViewWide => page(w.view_wides.iter(), skip, limit, |_, v| {
+                Row::ViewWide(v.clone())
+            }),
         })
     }
 
@@ -1067,6 +1257,10 @@ impl Txn for MemTxn<'_> {
             Row::Exposure(r) => self.put_exposure(r),
             Row::Command(r) => self.put_command(r),
             Row::Request(r) => self.put_request(r),
+            Row::Scope(r) => self.put_scope(r),
+            Row::Layer(r) => self.put_layer(r),
+            Row::Record(r) => self.put_record(r),
+            Row::ViewWide(r) => self.put_view_wide(r),
         }
     }
 }

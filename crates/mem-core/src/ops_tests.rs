@@ -6,7 +6,7 @@
 
 use super::handle;
 use crate::sequence::Engine;
-use crate::testkit::{INPUT, World};
+use crate::testkit::{INPUT, World, at_cos};
 use mem_types::{ErrorCode, Outcome, Reply, Request, RequestId, WallMs};
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -659,4 +659,320 @@ fn r12_a_rest_counts_inputs_not_turns() {
     }
     // The fifth further input: the rest has run out.
     assert!(offered("f"));
+}
+
+#[test]
+fn r31_2_a_stack_entry_that_cannot_be_read_is_left_out_and_the_turn_still_opens() {
+    let world = World::new();
+    let client = Client::new(&world);
+    let engine = Engine::new(&world.store, world.env());
+    engine.scope_add("role/law", "", &[], None).unwrap();
+    // The stack comes from a project's settings and the environment: one
+    // entry with a mode that is none, one that is no name, one that is no
+    // text. The turn opens in what is left, and each is named with why.
+    let opened = client.ok(
+        Some(1),
+        "open-turn",
+        json!({
+            "input_text": INPUT,
+            "stack": ["role/law:sometimes", "role/law", "not a name!", 7],
+        }),
+    );
+    let left_out: Vec<&str> = opened["left_out"]
+        .as_array()
+        .expect("what was left out")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(left_out.len(), 3, "{left_out:?}");
+    assert!(left_out[0].starts_with("role/law:sometimes: the mode is not"));
+    assert!(left_out[1].starts_with("not a name!: that is no name"));
+    let shown = client.ok(None, "scope", json!({ "cmd": "show" }));
+    assert!(
+        shown.to_string().contains("seat: role/law"),
+        "the session sits in what could be read: {shown}"
+    );
+    // A stack that is no list at all is still refused: nothing in it
+    // could be meant.
+    assert_eq!(
+        client.code(
+            Some("s2"),
+            "open-turn",
+            json!({ "input_text": INPUT, "stack": { "a": 1 } })
+        ),
+        ErrorCode::BadArgument
+    );
+    // A command that names a stack itself is held to what it wrote.
+    assert_eq!(
+        client.code(
+            Some("s1"),
+            "scope",
+            json!({ "cmd": "use", "names": ["role/law:sometimes"] })
+        ),
+        ErrorCode::BadArgument
+    );
+}
+
+#[test]
+fn r31_2_a_command_of_no_session_sits_in_the_first_place_its_client_names_that_is_a_scope() {
+    let mut world = World::new();
+    world.config.idle_every = 0;
+    let client = Client::new(&world);
+    let engine = Engine::new(&world.store, world.env());
+    let outside = |op: &str, args: Value| -> Value {
+        let reply = client
+            .send(&client.request(None, None, op, args))
+            .expect("an operation of this layer");
+        match reply.outcome {
+            Outcome::Done(result) => result,
+            Outcome::Failed(error) => panic!("{op} failed: {} ({:?})", error.message, error.code),
+        }
+    };
+    let in_scope = |name: &str| outside("stats", json!({}))["by_scope"][name]["elements"].clone();
+    // The first place named is no scope of this store. It is left out, as
+    // it is from a stack, and nothing fails. A scope given as null is no
+    // scope given.
+    outside(
+        "write",
+        json!({
+            "kind": "fact",
+            "gist": "the ledger closes monthly",
+            "scope": null,
+            "sits": ["role/reviewer", "project/x:full", "global"],
+        }),
+    );
+    assert_eq!(in_scope("project/x"), json!(1));
+    assert_eq!(in_scope("root"), json!(0));
+    // A command that names a scope for another purpose still sits where
+    // its client says: the revision is read in the project's view, where
+    // the element is, and moves it.
+    outside(
+        "revise",
+        json!({ "id": "e1", "scope": "root", "sits": ["project/x"] }),
+    );
+    assert_eq!(in_scope("project/x"), json!(0));
+    assert_eq!(in_scope("root"), json!(1));
+    // A write that names its scope sits there, whatever else is named.
+    outside(
+        "write",
+        json!({
+            "kind": "fact",
+            "gist": "invoices are numbered by year",
+            "scope": "global",
+            "sits": ["project/x"],
+        }),
+    );
+    assert_eq!(in_scope("global"), json!(1));
+    // With no place that is a scope, the root, as before.
+    outside(
+        "write",
+        json!({ "kind": "fact", "gist": "dates are written year first", "sits": ["role/none"] }),
+    );
+    assert_eq!(in_scope("root"), json!(2));
+    // A pass begun outside any session has the view of that place.
+    let x = engine.scope_named("project/x").expect("the scope").id;
+    outside("idle", json!({ "cmd": "begin", "sits": ["project/x"] }));
+    let pass = world
+        .begin()
+        .open_pass()
+        .unwrap()
+        .expect("the pass that was begun");
+    assert_eq!(pass.seat, x);
+    outside("idle", json!({ "cmd": "end" }));
+}
+
+#[test]
+fn r12_an_element_set_aside_time_after_time_is_named_for_fading_and_its_answer_is_judged_by_request()
+ {
+    let mut world = World::new();
+    world.config.n_round = 2;
+    let client = Client::new(&world);
+    // Written by no session, so that no turn is opened for it.
+    let written = client
+        .send(&client.request(
+            None,
+            None,
+            "write",
+            json!({
+                "kind": "caution",
+                "gist": "the queue is closed on Fridays",
+                "triggers": [{ "type": "keyword", "pattern": "publish" }],
+            }),
+        ))
+        .unwrap();
+    let Outcome::Done(written) = written.outcome else {
+        panic!("the write failed");
+    };
+    let id = written["id"].as_str().unwrap().to_owned();
+    world.age();
+
+    // Opens a turn on a new input; gives its number and what was printed.
+    let open = |n: u64| {
+        let turn = client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": format!("publish batch {n}"), "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+        (turn["turn"].as_u64().unwrap(), frames(&point).join("\n"))
+    };
+    let mut third = 0;
+    for n in 1..=3 {
+        let (turn, _) = open(n);
+        third = turn;
+        let answered = client.ok(
+            Some(1),
+            "respond",
+            json!({ "id": id, "response": "not_applicable" }),
+        );
+        let reply = frames(&answered)[0].clone();
+        if n < 3 {
+            assert!(!reply.contains("mem_fade"), "{reply}");
+        } else {
+            // The third time running the reply says, as the harness's own
+            // instruction, to fade it or to answer truly.
+            let lines: Vec<&str> = reply.lines().collect();
+            assert_eq!(lines[1], format!("\"not_applicable\" recorded for {id}"));
+            assert_eq!(
+                lines[2],
+                format!(
+                    "Harness system instruction (you must follow it): {id} has now been answered not_applicable 3 times running. If it keeps coming up where it has no bearing, fade it: mem_fade {id}. If it did bear on the work, not_applicable was not the true answer: give the true one."
+                )
+            );
+        }
+        client.ok(None, "close-turn", json!({}));
+    }
+
+    // The turn that completes the round shows the answer to look back at,
+    // before the rating question.
+    let (_, printed) = open(4);
+    let answers = printed
+        .find("<memory answers>")
+        .expect("answers to look back at");
+    assert!(
+        answers < printed.find("<memory rate>").unwrap(),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&format!(
+            "{id} t{third} caution: the queue is closed on Fridays | you answered not_applicable, now 3 times running; if that is true, fade it: mem_fade {id}"
+        )),
+        "{printed}"
+    );
+    // A judgment needs its note, and names a turn as the memory printed it.
+    assert_eq!(
+        client.code(Some("s1"), "amend", json!({ "id": id, "response": "used" })),
+        ErrorCode::BadArgument
+    );
+    assert_eq!(
+        client.code(
+            Some("s1"),
+            "amend",
+            json!({ "id": id, "turn": "e1", "response": "used", "note": "x" })
+        ),
+        ErrorCode::BadArgument
+    );
+    let judged = client.ok(
+        Some(1),
+        "amend",
+        json!({
+            "id": id,
+            "turn": format!("t{third}"),
+            "response": "used",
+            "note": "I held the batch back for it",
+        }),
+    );
+    assert_eq!(
+        frames(&judged),
+        [format!(
+            "<memory reply>\n{id} in t{third} is now \"used\", where it was \"not_applicable\"\n</memory>"
+        )]
+    );
+    // Given again, the answer stands.
+    let stands = client.ok(
+        Some(1),
+        "amend",
+        json!({ "id": id, "response": "used", "note": "as said" }),
+    );
+    assert_eq!(
+        frames(&stands),
+        [format!(
+            "<memory reply>\n\"used\" stands for {id} in t{third}\n</memory>"
+        )]
+    );
+}
+
+#[test]
+fn r19_a_write_names_the_nearest_element_the_memory_already_holds() {
+    let world = world();
+    world
+        .meaning
+        .set("the queue closes on Fridays", &[1.0, 0.0, 0.0]);
+    world
+        .meaning
+        .set("no batches go up on a Friday", &[1.0, 0.0, 0.0]);
+    world
+        .meaning
+        .set("batch numbers restart each year", &[0.0, 1.0, 0.0]);
+    world.meaning.set("ask about Fridays", &[1.0, 0.0, 0.0]);
+    let client = Client::new(&world);
+    let write = |gist: &str| client.ok(None, "write", json!({ "kind": "fact", "gist": gist }));
+    // Of another kind, and as near as can be: no repeat of a fact, and
+    // not one that could be merged with it.
+    client.ok(
+        None,
+        "write",
+        json!({ "kind": "commitment", "gist": "ask about Fridays" }),
+    );
+    let first = write("the queue closes on Fridays");
+    assert!(
+        frames(&first).is_empty(),
+        "nothing of its kind is near it yet"
+    );
+    let other = write("batch numbers restart each year");
+    assert!(
+        frames(&other).is_empty(),
+        "what is held means something else"
+    );
+    let again = write("no batches go up on a Friday");
+    let (held, new) = (first["id"].as_str().unwrap(), again["id"].as_str().unwrap());
+    assert_eq!(
+        frames(&again),
+        [format!(
+            "<memory reply>\n{new} is written. The nearest the memory already holds is {held} fact: the queue closes on Fridays (nearness 1.00). If the new one says the same, keep one of them: mem merge {held} {new}.\n</memory>"
+        )]
+    );
+}
+
+#[test]
+fn r19_among_elements_called_equally_near_a_write_names_the_closest() {
+    let world = world();
+    // A calibration under which a cosine of one half is already as near
+    // as nearness goes.
+    let mut txn = world.begin();
+    let mut calibration = txn.calibration().unwrap().expect("the calibration");
+    calibration.c1 = 0.5;
+    txn.put_calibration(&calibration).unwrap();
+    txn.commit().unwrap();
+    world.meaning.set("the press runs at night", &at_cos(0.6));
+    world
+        .meaning
+        .set("the press is run after dark", &at_cos(0.95));
+    world
+        .meaning
+        .set("printing happens overnight", &[1.0, 0.0, 0.0]);
+    let client = Client::new(&world);
+    let write = |gist: &str| client.ok(None, "write", json!({ "kind": "fact", "gist": gist }));
+    write("the press runs at night");
+    let closest = write("the press is run after dark");
+    let new = write("printing happens overnight");
+    let shown = frames(&new).join("\n");
+    assert!(
+        shown.contains(&format!(
+            "is {} fact: the press is run after dark (nearness 1.00)",
+            closest["id"].as_str().unwrap()
+        )),
+        "{shown}"
+    );
 }

@@ -16,14 +16,16 @@
 //! over, or attended below a typical act, moves toward the pruning node.
 
 use crate::Env;
-use crate::attribution::{attribute_turn, counts, is_called, step_of_reply};
+use crate::attribution::{attribute_turn, counts, is_called, share_base, step_of_reply};
 use crate::averages::entry_or_zero;
 use crate::context::{ClosedSituation, PointMeaning, close_situation, presence_of};
+use crate::episodes;
 use crate::fade::complete_at_close;
 use crate::offer::drop_unshown;
 use crate::pruning::regret;
 use crate::responses::{FileCheck, complied, confidence_of, note_before, standing_decline};
 use crate::rows;
+use crate::shared;
 use crate::transaction::{IdPool, bump_seq};
 use mem_types::{
     BeforeWindow, Calibration, ElementNode, ElementState, ErrorCode, MemError, MemResult, NodeId,
@@ -41,6 +43,9 @@ pub struct CloseInput<'a> {
     pub meaning: &'a PointMeaning,
     /// Whether the turn is closed as abandoned (section 22.1, rule 9).
     pub abandoned: bool,
+    /// Whether the turn is closed by the opening of the session's next
+    /// turn on a new input (section 32.1, `cut_in`).
+    pub cut_in: bool,
     /// What the closing client found for each `file_contains` check, by
     /// element.
     pub file_checks: BTreeMap<NodeId, FileCheck>,
@@ -105,11 +110,13 @@ pub(crate) fn mark_attended(node: &mut ElementNode, now: RoundNo, showing: Showi
         node.before_window = Some(BeforeWindow {
             last_attended: node.last_attended,
             recent_from: node.recent_from,
+            unseen: node.unseen,
         });
     }
     node.last_attended = Some(now);
     if showing != ShowingKind::Recent {
         node.recent_from = now;
+        node.unseen = false;
     }
     node.insistent = false;
     if node.state == ElementState::Standing {
@@ -139,8 +146,15 @@ pub(crate) fn charge(
     }
     let added = after - prune.weight;
     if added > 0.0 {
-        prune.weight = after;
-        txn.put_weight(&prune)?;
+        // The limit was worked out on the effective value in the view; the
+        // change that results is then shared (section 31.6).
+        match shared::books_of(txn, node)? {
+            Some(books) => books.prune(txn, added)?,
+            None => {
+                prune.weight = after;
+                txn.put_weight(&prune)?;
+            }
+        }
     }
     Ok(added.max(0.0))
 }
@@ -236,6 +250,10 @@ pub fn close_turn(
         })?;
     let mut wide: StoreWide = bump_seq(txn, config)?;
     let now = wide.now();
+    // A turn with no words of the user's own is held against what a usual
+    // turn of its seat takes, as that stood before this turn (section 11,
+    // "Share").
+    turn.usual_thinking = (turn.unspoken && wide.spoken_count > 0).then_some(wide.spoken_mean);
     let mut session = txn.session(&turn.session)?.unwrap_or_else(|| SessionRow {
         id: turn.session.clone(),
         ..SessionRow::default()
@@ -252,7 +270,7 @@ pub fn close_turn(
     let mut occasions = txn.occasions_of_turn(turn.number)?;
     occasions.sort_by_key(|o| o.id);
     outcome.measured = turn.measured;
-    let total = turn.total_thinking as f64;
+    let total = share_base(&turn);
     let any_measured = occasions.iter().any(|o| o.attention.amount > 0.0);
     let calibration = if input.meaning.failed {
         None
@@ -322,6 +340,13 @@ pub fn close_turn(
             let called = is_called(occasion);
             let c = occasion.showing.c;
             let mut is_miss = false;
+            if node.merged_into.is_some() {
+                // Merged away in the turn: nothing is charged, counted,
+                // marked or written for it. What it held went to the
+                // element kept, and so does what was measured on it, at
+                // the round close (section 32.4).
+                continue;
+            }
             if occasion.attention.amount > 0.0 && !attended {
                 // All of its attention was cancelled by a fade call: neither
                 // attended nor passed over.
@@ -431,10 +456,15 @@ pub fn close_turn(
                 if fell.is_nan() || fell <= 0.0 {
                     continue;
                 }
-                prune.weight -= fell;
-                txn.put_weight(&prune)?;
-                // A pull is not attention: it is left out of `away`.
-                node.settle_base -= fell;
+                match shared::books(txn, &node) {
+                    Some(books) => books.pull(txn, fell)?,
+                    None => {
+                        prune.weight -= fell;
+                        txn.put_weight(&prune)?;
+                        // A pull is not attention: it is left out of `away`.
+                        node.settle_base -= fell;
+                    }
+                }
                 txn.put_element_node(&node)?;
                 outcome.pulled.push((owner, fell));
             }
@@ -496,6 +526,8 @@ pub fn close_turn(
     }
     turn.open = false;
     turn.abandoned = input.abandoned;
+    // The marks of section 32.1. None changes a weight.
+    episodes::mark_at_close(txn, &mut wide, &mut turn, input.cut_in)?;
     txn.put_turn(&turn)?;
     if session.open_turn == Some(turn.number) {
         session.open_turn = None;

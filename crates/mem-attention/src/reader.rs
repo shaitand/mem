@@ -290,10 +290,21 @@ impl Reader {
 
     /// Reads what the transcript has gained since the last call.
     pub fn advance(&mut self) -> Result<Advance, ReadError> {
+        self.advance_within(None)
+    }
+
+    /// [`Reader::advance`], reading no further than the file's first
+    /// `limit` bytes: the transcript as it was when it had that length,
+    /// for an event that is taken up after the transcript has grown
+    /// (section 22.4). A line the limit cuts is left as a line still
+    /// being written. A reader that had already read past the limit reads
+    /// the file again from its start.
+    pub fn advance_within(&mut self, limit: Option<u64>) -> Result<Advance, ReadError> {
         let path = self.transcript_path.clone();
         let fail = |e| transcript_error(&path, e);
         let mut file = File::open(&path).map_err(fail)?;
-        let len = file.metadata().map_err(fail)?.len();
+        let whole = file.metadata().map_err(fail)?.len();
+        let len = limit.map_or(whole, |limit| limit.min(whole));
 
         // A part of a line held from an earlier call in this process is
         // read again from the file.
@@ -312,12 +323,27 @@ impl Reader {
         file.seek(SeekFrom::Start(start)).map_err(fail)?;
         let mut changes = Changes::default();
         let mut chunk = vec![0u8; CHUNK];
+        // With no limit the file is read to its end, wherever that is by
+        // then; with one, to the limit and no further.
+        let mut left = limit.map(|_| len.saturating_sub(start));
         loop {
-            match file.read(&mut chunk).map_err(fail)? {
+            let want = left.map_or(chunk.len(), |left| {
+                chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX))
+            });
+            if want == 0 {
+                break;
+            }
+            match file
+                .read(chunk.get_mut(..want).unwrap_or_default())
+                .map_err(fail)?
+            {
                 0 => break,
                 n => {
                     let bytes = chunk.get(..n).unwrap_or_default();
                     changes.merge(self.state.transcript.feed(bytes, &self.options));
+                    if let Some(left) = left.as_mut() {
+                        *left = left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+                    }
                 }
             }
         }

@@ -50,6 +50,7 @@ use mem_types::{
     StoreWide, Table, TriggerRow, TriggerSpec, TriggerType, TurnNo, TurnRow, Txn, WeightEntry,
     WordKind, WordRow,
 };
+use mem_types::{LayerEntry, RecordRow, ScopeId, ScopeRow, ViewWide};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -73,6 +74,12 @@ pub(crate) fn take_lost_mark(store: u64) -> bool {
             false
         }
     })
+}
+
+/// Marks this thread's last transaction on the store as one that lost a
+/// conflict: for one that could not begin.
+pub(crate) fn mark_lost(store: u64) {
+    LOST_ON.with(|lost| lost.set(store));
 }
 
 /// How far a transaction has gone.
@@ -931,7 +938,7 @@ impl Txn for SqlTxn<'_> {
     }
 
     fn put_session(&mut self, row: &SessionRow) -> StoreResult<()> {
-        self.put(Table::Session, &codec::session_cells(row))
+        self.put(Table::Session, &codec::session_cells(row)?)
     }
 
     fn turn(&self, number: TurnNo) -> StoreResult<Option<TurnRow>> {
@@ -1153,6 +1160,130 @@ impl Txn for SqlTxn<'_> {
         self.put(Table::Request, &codec::request_cells(row))
     }
 
+    // ----- scopes -----
+
+    fn scope(&self, id: ScopeId) -> StoreResult<Option<ScopeRow>> {
+        self.get(Table::Scope, id.0, codec::scope_from)
+    }
+
+    fn scope_by_name(&self, name: &str) -> StoreResult<Option<ScopeRow>> {
+        self.one(
+            &sql::lookups().scope_by_name,
+            &[Value::Text(name)],
+            codec::scope_from,
+        )
+    }
+
+    fn scopes(&self) -> StoreResult<Vec<ScopeRow>> {
+        self.many(&sql::of(Table::Scope).all, &[], codec::scope_from)
+    }
+
+    fn put_scope(&mut self, row: &ScopeRow) -> StoreResult<()> {
+        if let Some(holder) = self.scope_by_name(&row.name)?
+            && holder.id != row.id
+        {
+            return Err(StoreError::Constraint(format!(
+                "the scope name {:?} is taken",
+                row.name
+            )));
+        }
+        self.put(Table::Scope, &codec::scope_cells(row)?)
+    }
+
+    fn layer(&self, scope: ScopeId, owner: NodeId, target: NodeId) -> StoreResult<Option<f64>> {
+        let (Some(owner), Some(scope), Some(target)) = (
+            codec::id_param(owner.0),
+            codec::id_param(scope.0),
+            codec::id_param(target.0),
+        ) else {
+            return Ok(None);
+        };
+        Ok(self
+            .one(
+                &sql::of(Table::Layer).get,
+                &[Value::Int(owner), Value::Int(scope), Value::Int(target)],
+                codec::layer_from,
+            )?
+            .map(|entry| entry.weight))
+    }
+
+    fn layer_row(&self, scope: ScopeId, owner: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        let (Some(owner), Some(scope)) = (codec::id_param(owner.0), codec::id_param(scope.0))
+        else {
+            return Ok(Vec::new());
+        };
+        self.many(
+            &sql::lookups().layer_row,
+            &[Value::Int(owner), Value::Int(scope)],
+            codec::layer_from,
+        )
+    }
+
+    fn layers_of(&self, owner: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        self.by_id(&sql::lookups().layers_of, owner.0, codec::layer_from)
+    }
+
+    fn layers_to(&self, target: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        self.by_id(&sql::lookups().layers_to, target.0, codec::layer_from)
+    }
+
+    fn put_layer(&mut self, entry: &LayerEntry) -> StoreResult<()> {
+        self.put(Table::Layer, &codec::layer_cells(entry)?)
+    }
+
+    fn delete_layers_of(&mut self, owner: NodeId) -> StoreResult<()> {
+        match codec::id_param(owner.0) {
+            Some(owner) => self.change(&sql::lookups().delete_layers_of, &[Value::Int(owner)]),
+            None => Ok(()),
+        }
+    }
+
+    fn record(&self, scope: ScopeId, node: NodeId) -> StoreResult<Option<RecordRow>> {
+        let (Some(node), Some(scope)) = (codec::id_param(node.0), codec::id_param(scope.0)) else {
+            return Ok(None);
+        };
+        self.one(
+            &sql::of(Table::Record).get,
+            &[Value::Int(node), Value::Int(scope)],
+            codec::record_from,
+        )
+    }
+
+    fn records_of(&self, node: NodeId) -> StoreResult<Vec<RecordRow>> {
+        self.by_id(&sql::lookups().records_of, node.0, codec::record_from)
+    }
+
+    fn put_record(&mut self, row: &RecordRow) -> StoreResult<()> {
+        self.put(Table::Record, &codec::record_cells(row)?)
+    }
+
+    fn delete_records_of(&mut self, node: NodeId) -> StoreResult<()> {
+        match codec::id_param(node.0) {
+            Some(node) => self.change(&sql::lookups().delete_records_of, &[Value::Int(node)]),
+            None => Ok(()),
+        }
+    }
+
+    fn view_wide(&self, seat: ScopeId) -> StoreResult<Option<ViewWide>> {
+        self.get(Table::ViewWide, seat.0, codec::view_wide_from)
+    }
+
+    fn view_wides(&self) -> StoreResult<Vec<ViewWide>> {
+        self.many(&sql::of(Table::ViewWide).all, &[], codec::view_wide_from)
+    }
+
+    fn put_view_wide(&mut self, row: &ViewWide) -> StoreResult<()> {
+        self.put(Table::ViewWide, &codec::view_wide_cells(row)?)
+    }
+
+    fn unviewed(&self) -> &dyn Txn {
+        self
+    }
+
+    fn unviewed_mut(&mut self) -> &mut dyn Txn {
+        self
+    }
+
     // ----- whole tables -----
 
     fn count(&self, table: Table) -> StoreResult<u64> {
@@ -1200,6 +1331,10 @@ impl Txn for SqlTxn<'_> {
             Row::Exposure(r) => self.put_exposure(r),
             Row::Command(r) => self.put_command(r),
             Row::Request(r) => self.put_request(r),
+            Row::Scope(r) => self.put_scope(r),
+            Row::Layer(r) => self.put_layer(r),
+            Row::Record(r) => self.put_record(r),
+            Row::ViewWide(r) => self.put_view_wide(r),
         }
     }
 }

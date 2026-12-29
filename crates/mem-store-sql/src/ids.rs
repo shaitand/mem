@@ -124,9 +124,15 @@ impl Ids {
         Ok(Some(id))
     }
 
-    /// The next id of a kind, given from above the mark. Only for the
-    /// thread that holds the turn to write: its own commit writes the mark
-    /// past this id, and if it never commits the id is in no stored row.
+    /// The next id of a kind, given from above the mark. For the thread
+    /// that holds the turn to write: its own commit writes the mark past
+    /// this id, and if it never commits the id is in no stored row. And
+    /// for a thread that must not stand in this store's line because it
+    /// holds the turn on a higher shard: the next commit here writes the
+    /// mark, and until then the id is covered by the shard that stores the
+    /// row, whose own commit raises its counter and its mark past every id
+    /// it stores; the next id of a store of several shards is the
+    /// greatest any shard would give.
     pub(crate) fn give_beyond_mark(&self, kind: IdKind) -> StoreResult<u64> {
         let mut counters = self.lock();
         let counter = &mut counters[slot(kind)];

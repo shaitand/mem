@@ -381,6 +381,12 @@ pub fn attribute_turn(
         if in_pass(step) {
             continue;
         }
+        // One the command ended without naming it was live when this step
+        // began, and takes no part after it.
+        for node in &command.ended {
+            let last = last_named.entry(*node).or_default();
+            *last = (*last).max(step);
+        }
         for node in &command.names {
             named.entry(step).or_default().insert(*node);
             let last = last_named.entry(*node).or_default();
@@ -472,6 +478,18 @@ pub fn attribute_turn(
         node_rows.insert(node, txn.element_node(node)?);
     }
     let with_occasion: BTreeSet<NodeId> = occasions.iter().map(|o| o.node).collect();
+    // One merged away by no command of this turn, in a pass begun from it
+    // or by another session, was live in every step the turn has: what
+    // was measured on it stands (section 32.4).
+    let ended_here: BTreeSet<NodeId> = commands
+        .iter()
+        .flat_map(|command| command.ended.iter().copied())
+        .collect();
+    for (node, row) in &node_rows {
+        if row.as_ref().is_some_and(|row| row.merged_into.is_some()) && !ended_here.contains(node) {
+            last_named.insert(*node, u64::MAX);
+        }
+    }
     let takes = |node: NodeId, step: u64| {
         takes_part(
             node_rows.get(&node).and_then(Option::as_ref),
@@ -502,7 +520,14 @@ pub fn attribute_turn(
             cancel_to.get(&node).copied(),
             command_count.get(&node).copied().unwrap_or(0),
         );
-        if occasion.attention.amount > 0.0 {
+        if set_aside(&occasion) || occasion.context_of.is_some() {
+            // Answered as having no bearing on the work: it is not in
+            // hand, whatever thought the answer took (section 7.3). Nor
+            // is one that is only being looked back at: that thought is
+            // about an earlier turn, not the work in hand (section 14.1).
+            turn.context
+                .retain(|entry| entry.node != occasion.node || entry.kind != NodeKind::Element);
+        } else if occasion.attention.amount > 0.0 {
             // In hand as of this report (section 13, step 4), whether or not
             // a fade call cancelled the attention (section 15).
             make_present(&mut turn.context, occasion.node, NodeKind::Element, 1.0);
@@ -610,7 +635,11 @@ pub fn attribute_pass(
             continue;
         }
         let review = review_of(step);
-        for node in &command.names {
+        // The step that merges an element under review away operates on
+        // it too: what it measures there is the kept element's at the end
+        // of the pass, whether or not that one is under review (section
+        // 32.4).
+        for node in command.names.iter().chain(&command.ended) {
             // Only an element under review in that step.
             if occasions
                 .iter()
@@ -746,6 +775,24 @@ pub fn measured_nodes(occasions: &[OccasionRecord]) -> BTreeSet<NodeId> {
         .filter(|o| o.attention.amount > 0.0)
         .map(|o| o.node)
         .collect()
+}
+
+/// Whether the occasion's answer says the element had no bearing on the
+/// work: such an element is not in hand, and its attention adds to no
+/// other entry (sections 7.3 and 14).
+pub fn set_aside(occasion: &OccasionRecord) -> bool {
+    occasion.response == Some(mem_types::Response::NotApplicable)
+}
+
+/// What the shares of a turn are taken of (section 11, "Share"): all the
+/// thinking of the turn; for a turn that carries no words of the user's
+/// own and thought less than a usual turn, what a usual turn takes.
+pub fn share_base(turn: &TurnRow) -> f64 {
+    let total = turn.total_thinking as f64;
+    match turn.usual_thinking {
+        Some(usual) if turn.unspoken && usual > total => usual,
+        _ => total,
+    }
 }
 
 /// Attention that counts: attention not cancelled (section 13, step 3).

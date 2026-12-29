@@ -12,7 +12,7 @@
 //! it and are not repeated here. The meaning vector is stored beside the
 //! node (`Txn::element_vector`).
 
-use crate::ids::{ElementId, NodeId, RoundNo, TurnNo};
+use crate::ids::{ElementId, NodeId, RoundNo, ScopeId, TurnNo};
 use crate::reference::{ChunkIdentity, ContentHash};
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +197,12 @@ pub enum Source {
         /// The document's path.
         path: String,
     },
+    /// A turn the element was written from in a review of it (section
+    /// 32.2).
+    Turn {
+        /// The turn's number.
+        turn: TurnNo,
+    },
 }
 
 /// One version of an element's text (section 5.2, the fields that are
@@ -243,6 +249,9 @@ pub struct BeforeWindow {
     pub last_attended: Option<RoundNo>,
     /// `recent_from` at that moment.
     pub recent_from: RoundNo,
+    /// Whether `recent_from` was empty at that moment (section 31.4).
+    #[serde(default, skip_serializing_if = "crate::records::is_false")]
+    pub unseen: bool,
 }
 
 /// Everything of an element that belongs to the node (section 5.2, the
@@ -304,6 +313,10 @@ pub struct ElementNode {
     pub flag_strength: f64,
     /// How many times the element has cooled off.
     pub cooled_n: u64,
+    /// How many answers of `not_applicable` it has been given one after
+    /// the other, with no other answer between (section 12).
+    #[serde(default, skip_serializing_if = "crate::records::is_no_count")]
+    pub na_run: u64,
     /// The last non-empty note given with a response.
     pub last_note: Option<String>,
     /// The round of creation. It stands in where `last_attended` or
@@ -327,6 +340,23 @@ pub struct ElementNode {
     /// The round in which stage D made the element `pruned`. Emptied by a
     /// regret.
     pub pruned_at: Option<RoundNo>,
+    /// The scope the element lives in (section 31.3). It belongs to the
+    /// node, not to a version.
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub scope: ScopeId,
+    /// The element of a wider scope this one stands in for (section 31.3,
+    /// "Shadowing").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadows: Option<NodeId>,
+    /// The element this one was merged into (section 32.4). An id of this
+    /// one given in a later command is taken as that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<NodeId>,
+    /// Set only in a row put together for a view that has no record of the
+    /// element (section 31.4): `recent_from` is then empty, and the element
+    /// is not recent there.
+    #[serde(default, skip_serializing_if = "crate::records::is_false")]
+    pub unseen: bool,
 }
 
 #[cfg(test)]

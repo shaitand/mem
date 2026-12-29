@@ -16,9 +16,10 @@
 //! time of recent points are gone when it exits and nothing depends on
 //! them.
 
+use crate::client::{Asks, Caller, request_id};
 use crate::files::{self, canonical_text};
 use crate::home::Home;
-use crate::pipe;
+use crate::{hook, journal, pipe};
 use interprocess::local_socket::Stream;
 use interprocess::local_socket::prelude::*;
 use mem_core::sequence::Engine;
@@ -38,7 +39,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /// How a run of the store process ended.
@@ -66,6 +67,9 @@ const ANNOUNCED_MAX: usize = 256;
 const ANNOUNCED_FOR: Duration = Duration::from_secs(600);
 /// How many recent points the slowest is taken over.
 const POINTS_KEPT: usize = 100;
+/// The folder among a store's own files that `mem store join` passes an
+/// export through.
+pub const JOINS_FOLDER: &str = "joins";
 
 /// The store process.
 pub struct Server {
@@ -78,6 +82,8 @@ pub struct Server {
     words: TextRules,
     announced: Mutex<VecDeque<Announced>>,
     late_hooks: AtomicU64,
+    /// Requests answered with the error `conflict`.
+    conflicts_answered: AtomicU64,
     clients: AtomicU64,
     quiet_since: Mutex<Instant>,
     exiting: AtomicBool,
@@ -85,6 +91,99 @@ pub struct Server {
     stopped: AtomicBool,
     backed_up_at: AtomicU64,
     points: Mutex<VecDeque<u64>>,
+    /// The connection whose join this store is closed for, or 0 while it
+    /// is open (section 31.2): from the export a join asked for until
+    /// that join ends, or until the connection that asked for it closes.
+    /// Nothing is asked of the store meanwhile, so that what the export
+    /// holds is all the store holds. A connection of its own is counted
+    /// among the clients, so the process does not leave for want of use
+    /// while it is closed; and a join that dies leaves no store closed.
+    joining: AtomicU64,
+    /// The number the next connection takes, from 1.
+    connections: AtomicU64,
+    /// The requests under way, and whether the process was asked to leave
+    /// while some were.
+    flight: Mutex<Flight>,
+    /// Held by whoever takes up the journal: one at a time, in order.
+    journal: Mutex<()>,
+    /// Journal entries taken up, and those dropped.
+    journal_applied: AtomicU64,
+    journal_dropped: AtomicU64,
+    /// The ids of the requests being answered. A request that comes under
+    /// an id being answered waits for that answer and is then given it
+    /// from the record: the record is written after the work, and two at
+    /// once would each find none and each do the work (section 22.1,
+    /// rule 4).
+    answering: Mutex<BTreeSet<RequestId>>,
+    answered: Condvar,
+}
+
+/// A request being answered: its id is held until the answer is made.
+struct Answering<'a> {
+    server: &'a Server,
+    id: &'a RequestId,
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        lock(&self.server.answering).remove(self.id);
+        self.server.answered.notify_all();
+    }
+}
+
+/// The requests under way (section 22.3). A process asked to leave while
+/// some are goes on serving until those are done, and only those: what
+/// comes after the asking is served, and waited for by nobody.
+#[derive(Default)]
+struct Flight {
+    under_way: u64,
+    /// Asked to leave, and still serving.
+    leaving: bool,
+    /// Of the requests under way when it was asked, those not yet done.
+    owed: u64,
+}
+
+/// One request under way, from its start to its answer.
+struct UnderWay<'a> {
+    server: &'a Server,
+    /// It began before the process was asked to leave.
+    before: bool,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let leave = {
+            let mut flight = lock(&self.server.flight);
+            flight.under_way = flight.under_way.saturating_sub(1);
+            if self.before && flight.leaving {
+                flight.owed = flight.owed.saturating_sub(1);
+            }
+            flight.leaving && flight.owed == 0
+        };
+        if leave {
+            self.server.begin_exit();
+        }
+    }
+}
+
+/// What a request is refused with when the store has been let go of.
+const EXITING: &str = "the store process is exiting";
+
+/// What a request is refused with while the store is closed for a join.
+const JOINING: &str = "this store is being joined into the shared store: ask again in a moment";
+
+/// How often the store process asks again, in place, a request of a
+/// journal entry that lost its conflicts, and how long it waits between.
+const JOURNAL_TRIES: u32 = 10;
+const JOURNAL_PAUSE: Duration = Duration::from_millis(50);
+
+/// Whether a reply says no more than that this process is on its way out.
+/// Such a reply is not written: the connection ends instead, and the
+/// client sends the request again to the next store process, under the
+/// same id (section 22.3).
+fn is_exiting(reply: &Reply) -> bool {
+    matches!(&reply.outcome, Outcome::Failed(error)
+        if error.code == ErrorCode::Conflict && error.message == EXITING)
 }
 
 fn now_ms() -> u64 {
@@ -191,12 +290,21 @@ impl Server {
             meaning_note: meaning.note,
             announced: Mutex::new(VecDeque::new()),
             late_hooks: AtomicU64::new(0),
+            conflicts_answered: AtomicU64::new(0),
             clients: AtomicU64::new(0),
             quiet_since: Mutex::new(Instant::now()),
             exiting: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             backed_up_at: AtomicU64::new(wide.rounds_closed),
+            joining: AtomicU64::new(0),
+            connections: AtomicU64::new(1),
             points: Mutex::new(VecDeque::new()),
+            flight: Mutex::new(Flight::default()),
+            journal: Mutex::new(()),
+            journal_applied: AtomicU64::new(0),
+            journal_dropped: AtomicU64::new(0),
+            answering: Mutex::new(BTreeSet::new()),
+            answered: Condvar::new(),
         }))
     }
 
@@ -209,20 +317,127 @@ impl Server {
         }
     }
 
-    /// Asks the process to exit once its requests in flight are done, and
-    /// wakes the loop that waits for clients.
+    /// Stops the process from taking clients, and wakes the loop that
+    /// waits for them. The requests in flight are waited for when the
+    /// store is closed.
     fn begin_exit(&self) {
         if !self.exiting.swap(true, Ordering::SeqCst) {
             let _ = pipe::connect(&self.home.folder);
         }
     }
 
+    /// Marks a request as under way until what this gives is dropped.
+    fn under_way(&self) -> UnderWay<'_> {
+        let mut flight = lock(&self.flight);
+        flight.under_way += 1;
+        UnderWay {
+            server: self,
+            before: !flight.leaving,
+        }
+    }
+
+    /// The process is asked to leave. With nothing under way it leaves
+    /// now. With a request under way it goes on serving, that request and
+    /// whatever comes meanwhile, and leaves when the requests that were
+    /// under way at the asking are done (section 22.3). Gives whether it
+    /// still serves.
+    fn leave(&self) -> bool {
+        let serving = {
+            let mut flight = lock(&self.flight);
+            if !flight.leaving && flight.under_way > 0 {
+                flight.leaving = true;
+                flight.owed = flight.under_way;
+            }
+            flight.leaving && flight.owed > 0
+        };
+        if !serving {
+            self.begin_exit();
+        }
+        serving && !self.exiting.load(Ordering::SeqCst)
+    }
+
+    /// Takes up the journal (section 22.4): every event a hook left
+    /// because the store process did not take it in time, oldest first,
+    /// before the request that found them is served. Each is done as the
+    /// hook would have done it, at the moment it happened, with nothing
+    /// printed. An entry is taken away once it has been taken up, whether
+    /// or not the store refused something of it; one that finds the store
+    /// closed stays, and so do those after it. Gives whether entries were
+    /// left because the store is closed.
+    fn take_up_journal(&self) -> bool {
+        if !journal::any(&self.home.folder) {
+            return false;
+        }
+        let _one = lock(&self.journal);
+        journal::sweep(&self.home.folder);
+        for path in journal::waiting(&self.home.folder) {
+            if self.exiting.load(Ordering::SeqCst) || self.joining.load(Ordering::SeqCst) != 0 {
+                return true;
+            }
+            let now = now_ms();
+            let entry = match journal::find(&path) {
+                // Its hook came to the end of its work after all and took
+                // it away.
+                journal::Found::Gone => continue,
+                journal::Found::Entry(entry)
+                    if now.saturating_sub(entry.at_ms) <= journal::KEPT_FOR_MS =>
+                {
+                    entry
+                }
+                journal::Found::Entry(_) | journal::Found::NoEntry => {
+                    journal::remove(&path);
+                    self.journal_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            let mut direct = Direct {
+                server: self,
+                entry: &entry.id,
+                at: entry.at_ms.min(now),
+                closed: false,
+            };
+            let taken = hook::take_up(&mut direct, &entry, &self.home);
+            if direct.closed {
+                return true;
+            }
+            journal::remove(&path);
+            let count = if taken {
+                &self.journal_applied
+            } else {
+                &self.journal_dropped
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+
+    /// Holds a request's id while it is answered, waiting first for any
+    /// request under the same id that is being answered now.
+    fn answering<'a>(&'a self, id: &'a RequestId) -> Option<Answering<'a>> {
+        if id.as_str().is_empty() {
+            return None;
+        }
+        let mut ids = lock(&self.answering);
+        while ids.contains(id) {
+            ids = self
+                .answered
+                .wait(ids)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        ids.insert(id.clone());
+        Some(Answering { server: self, id })
+    }
+
     /// Serves until asked to exit or until there has been no client for
     /// `SERVE_IDLE`, then closes the store.
     pub fn serve(self) -> Result<(), String> {
-        let listener = pipe::listen(&self.home.folder)
-            .map_err(|error| format!("{}: {error}", pipe::name_of(&self.home.folder)))?;
-        let server = Arc::new(self);
+        Server::serve_shared(Arc::new(self))
+    }
+
+    /// [`Server::serve`], for a store process someone else also holds.
+    fn serve_shared(server: Arc<Server>) -> Result<(), String> {
+        let listener = pipe::listen(&server.home.folder)
+            .map_err(|error| format!("{}: {error}", pipe::name_of(&server.home.folder)))?;
         let idle = Duration::from_millis(server.home.config.serve_idle);
         let watcher = Arc::clone(&server);
         std::thread::spawn(move || {
@@ -274,6 +489,7 @@ impl Server {
     /// One client, from its greeting to the end of its connection.
     fn connection(&self, stream: Stream) {
         let started = Instant::now();
+        let number = self.connections.fetch_add(1, Ordering::SeqCst);
         let mut conn = BufReader::new(stream);
         let mut budget: Option<u64> = None;
         let mut said_bye = false;
@@ -311,15 +527,45 @@ impl Server {
                     )),
                     Ok(value) if value.get("hello").is_some() => {
                         budget = value["budget_ms"].as_u64();
-                        json!({ "hello": PROTOCOL_VERSION })
+                        // The program is named so that a client of a newer
+                        // one can put its own in this one's place.
+                        json!({
+                            "hello": mem_types::greeting_answer(value["hello"].as_u64()),
+                            "program": mem_types::PROGRAM,
+                        })
                     }
                     Ok(value) if value.get("bye").is_some() => {
                         said_bye = true;
                         break;
                     }
-                    Ok(value) if value.get("control").is_some() => self.control(&value),
+                    Ok(value) if value.get("control").is_some() => {
+                        // What a control line tells of a turn is told
+                        // after the journal, like any request.
+                        if matches!(value["control"].as_str(), Some("turn" | "checks")) {
+                            let _under_way = self.under_way();
+                            self.take_up_journal();
+                            self.control(&value)
+                        } else {
+                            self.control(&value)
+                        }
+                    }
                     Ok(value) => match serde_json::from_value::<Request>(value) {
-                        Ok(request) => json!(self.request(&request)),
+                        Ok(request) => {
+                            let _under_way = self.under_way();
+                            // Entries left because this process is on its
+                            // way out are the next one's to take up, and
+                            // so is whatever came after them.
+                            if self.take_up_journal() && self.exiting.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let reply = self.request_on(number, &request);
+                            if is_exiting(&reply) {
+                                // Not answered: the client sends it again
+                                // to the next store process.
+                                break;
+                            }
+                            json!(reply)
+                        }
                         Err(error) => json!(Reply::failed(
                             RequestId::default(),
                             ErrorCode::BadArgument,
@@ -332,6 +578,11 @@ impl Server {
                 break;
             }
         }
+        // A store closed for the join of this connection opens again when
+        // the connection ends, whether or not it said the join had ended.
+        let _ = self
+            .joining
+            .compare_exchange(number, 0, Ordering::SeqCst, Ordering::SeqCst);
         if let Some(budget) = budget {
             let late = started.elapsed() > Duration::from_millis(budget);
             if late || !said_bye {
@@ -345,8 +596,11 @@ impl Server {
         let text = |key: &str| value[key].as_str().map(str::to_owned);
         match value["control"].as_str() {
             Some("exit") => {
-                self.begin_exit();
-                json!({ "ok": true })
+                if self.leave() {
+                    json!({ "ok": true, "serving": true })
+                } else {
+                    json!({ "ok": true })
+                }
             }
             Some("announce") => {
                 let (Some(session), Some(op)) = (text("session"), text("op")) else {
@@ -427,35 +681,81 @@ impl Server {
     fn with_engine<T>(&self, work: impl FnOnce(&Engine<'_>) -> MemResult<T>) -> MemResult<T> {
         let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
         let Some(store) = guard.as_ref() else {
-            return Err(refused(ErrorCode::Conflict, "the store process is exiting"));
+            return Err(refused(ErrorCode::Conflict, EXITING));
         };
-        work(&Engine {
-            store,
-            env: self.env(),
-        })
+        work(&Engine::new(store, self.env()))
     }
 
-    /// Answers one request.
-    pub fn request(&self, request: &Request) -> Reply {
+    /// Answers one request of the connection with this number, and counts
+    /// an answer that is the error `conflict`: the one who asked was told
+    /// to ask again, which the store's own running again is there to spare
+    /// them (section 22.1, rule 3).
+    fn request_on(&self, connection: u64, request: &Request) -> Reply {
+        self.request_at(connection, request, None)
+    }
+
+    /// [`Server::request_on`], at a moment the caller gives: an event of
+    /// the journal is done at the moment it happened.
+    fn request_at(&self, connection: u64, request: &Request, at: Option<u64>) -> Reply {
+        let _answering = self.answering(&request.id);
+        let reply = self.answer_on(connection, request, at);
+        // One that is not written is not an answer anyone was given.
+        if matches!(&reply.outcome, Outcome::Failed(error) if error.code == ErrorCode::Conflict)
+            && !is_exiting(&reply)
+        {
+            self.conflicts_answered.fetch_add(1, Ordering::Relaxed);
+        }
+        reply
+    }
+
+    fn answer_on(&self, connection: u64, request: &Request, at: Option<u64>) -> Reply {
         let id = request.id.clone();
-        if request.v != PROTOCOL_VERSION {
+        if !mem_types::speaks(u64::from(request.v)) {
             return Reply::failed(
                 id,
                 ErrorCode::BadArgument,
                 format!(
-                    "the request is of protocol version {}, and this store process speaks {PROTOCOL_VERSION}",
-                    request.v
+                    "the request is of protocol version {}, and this store process speaks {} to {PROTOCOL_VERSION}",
+                    request.v,
+                    mem_types::OLDEST_PROTOCOL
                 ),
             );
         }
+        let own_export = request.op == "export"
+            && request.args.get("own").and_then(Value::as_bool) == Some(true);
+        if own_export {
+            // Closed first, then every request under way is waited for:
+            // one that began before sees the store through, and one that
+            // begins after is refused below.
+            // One join at a time: a store closed for another connection
+            // is closed to this one too.
+            if let Err(other) =
+                self.joining
+                    .compare_exchange(0, connection, Ordering::SeqCst, Ordering::SeqCst)
+                && other != connection
+            {
+                return Reply::failed(id, ErrorCode::Conflict, JOINING);
+            }
+            drop(self.store.write().unwrap_or_else(PoisonError::into_inner));
+        }
+        if request.op == "join-end" {
+            // The join is ended by the connection that began it, and by
+            // no other: a store closed for one join is not opened by the
+            // end of another.
+            let _ =
+                self.joining
+                    .compare_exchange(connection, 0, Ordering::SeqCst, Ordering::SeqCst);
+            let open = self.joining.load(Ordering::SeqCst) == 0;
+            return Reply::done(id, json!({ "open": open }));
+        }
         let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
         let Some(store) = guard.as_ref() else {
-            return Reply::failed(id, ErrorCode::Conflict, "the store process is exiting");
+            return Reply::failed(id, ErrorCode::Conflict, EXITING);
         };
-        let engine = Engine {
-            store,
-            env: self.env(),
-        };
+        if !own_export && self.joining.load(Ordering::SeqCst) != 0 {
+            return Reply::failed(id, ErrorCode::Conflict, JOINING);
+        }
+        let engine = Engine::new(store, self.env());
         let folder = self.working_folder(&engine, request);
         let folder = folder.as_deref();
         let own = match request.op.as_str() {
@@ -465,6 +765,7 @@ impl Server {
             "backup" => Some(self.backup(store, request, folder)),
             "export" => Some(self.export(store, request, folder)),
             "import" => Some(self.import(store, request, folder)),
+            "join" => Some(self.join(&engine, request)),
             "serve" => Some(Err(bad("`serve` is run, not asked for"))),
             _ => None,
         };
@@ -482,14 +783,14 @@ impl Server {
         }
         let changed = |listed: Vec<DocumentRow>| self.changed_documents(&engine, listed, folder);
         let began = Instant::now();
-        let mut reply = ops::handle_with(&engine, request, WallMs(now_ms()), &changed)
-            .unwrap_or_else(|| {
-                Reply::failed(
-                    id,
-                    ErrorCode::BadArgument,
-                    format!("`{op}` is not an operation of the store process"),
-                )
-            });
+        let wall = WallMs(at.unwrap_or_else(now_ms));
+        let mut reply = ops::handle_with(&engine, request, wall, &changed).unwrap_or_else(|| {
+            Reply::failed(
+                id,
+                ErrorCode::BadArgument,
+                format!("`{op}` is not an operation of the store process"),
+            )
+        });
         if !reply.ok() {
             return reply;
         }
@@ -545,9 +846,16 @@ impl Server {
             })
             .collect();
         json!({
+            "program": mem_types::PROGRAM,
             "late_hooks": self.late_hooks.load(Ordering::Relaxed),
+            "conflicts_answered": self.conflicts_answered.load(Ordering::Relaxed),
             "slowest_recent_point_us": lock(&self.points).iter().max().copied(),
             "clients": self.clients.load(Ordering::SeqCst),
+            "journal": {
+                "waiting": journal::waiting(&self.home.folder).len(),
+                "taken_up": self.journal_applied.load(Ordering::Relaxed),
+                "dropped": self.journal_dropped.load(Ordering::Relaxed),
+            },
             "shards": shards,
             "commits_over_several_shards": store.commits_over_several_shards(),
         })
@@ -738,14 +1046,18 @@ impl Server {
         let env = self.env();
         let integrity = store.integrity_check()?;
         let component = env.meaning.id();
-        let (wide, calibration, owed) = {
+        let (wide, calibration, owed, measurement) = {
             let txn = store.begin_read()?;
             (
                 rows::store_wide(txn.as_ref(), env.config)?,
                 txn.calibration()?,
                 recompute::recompute_owed(txn.as_ref(), &env)?,
+                mem_core::measure::seat_health(txn.as_ref(), env.config)?,
             )
         };
+        // A warning, never a failure: attention that does not reach the
+        // memory is silent otherwise (section 33.2).
+        let warnings = mem_core::measure::warnings(&measurement);
         let owed = owed || wide.meaning_by != component;
         let server_answers = match &self.home.config.meaning {
             MeaningSetting::Server { .. } => Some(
@@ -770,6 +1082,8 @@ impl Server {
             integrity.is_empty() && server_answers != Some(false) && self.meaning_note.is_none();
         Ok(json!({
             "ok": ok,
+            "warnings": warnings,
+            "measurement": measurement,
             "integrity": integrity,
             "schema_version": SCHEMA_VERSION,
             "shards": store.shard_count(),
@@ -866,12 +1180,78 @@ impl Server {
         request: &Request,
         folder: Option<&str>,
     ) -> MemResult<Value> {
-        let path = self.allowed_new_path(request, folder)?;
         let batch = usize::try_from(self.home.config.store_batch)
             .unwrap_or(200)
             .max(1);
+        // `own`: among the store's own files, for `mem store join`, which
+        // takes the file away once it is written.
+        let path = if request.args.get("own").and_then(Value::as_bool) == Some(true) {
+            let folder = self.home.folder.join(JOINS_FOLDER);
+            std::fs::create_dir_all(&folder)
+                .map_err(|error| bad(format!("{}: {error}", folder.display())))?;
+            folder
+                .join(format!("out-{:013}-{}.jsonl", now_ms(), std::process::id()))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            self.allowed_new_path(request, folder)?
+        };
         let rows = files::export(store, &path, batch)?;
         Ok(json!({ "path": path, "rows": rows }))
+    }
+
+    /// `join` (section 31.2): the export of a store of its own, which
+    /// `mem store join` has put among this store's own files, becomes the
+    /// scope named. `file` is a name in the store's `joins` folder and
+    /// nothing else: this reads no path a request gives. `from` names the
+    /// store joined: a store is brought once, and a join of one brought
+    /// before is answered with what it brought then. With no `file` the
+    /// request only asks whether `from` was joined.
+    fn join(&self, engine: &Engine<'_>, request: &Request) -> MemResult<Value> {
+        let from = request
+            .args
+            .get("from")
+            .and_then(Value::as_str)
+            .filter(|from| !from.trim().is_empty())
+            .ok_or_else(|| bad("`from` is missing"))?;
+        let answer = |joined: &mem_core::join::Joined, scope: &str| -> MemResult<Value> {
+            let mut reply = serde_json::to_value(joined)
+                .map_err(|error| bad(format!("the outcome does not print: {error}")))?;
+            reply["joined"] = json!(true);
+            reply["scope"] = json!(scope);
+            // Vectors made by another component are not brought: they are
+            // owed.
+            reply["recompute_owed"] = json!(!joined.vectors);
+            Ok(reply)
+        };
+        let Some(name) = request.args.get("file").and_then(Value::as_str) else {
+            return match engine.joined_before(from)? {
+                Some((scope, before)) => answer(&before, &scope),
+                None => Ok(json!({ "joined": false })),
+            };
+        };
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(bad("`file` is a name in the store's joins folder"));
+        }
+        let scope = request
+            .args
+            .get("scope")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("`scope` is missing"))?;
+        let path = self.home.folder.join(JOINS_FOLDER).join(name);
+        if let Some((scope, before)) = engine.joined_before(from)? {
+            let _ = std::fs::remove_file(&path);
+            return answer(&before, &scope);
+        }
+        let rows = files::read_rows(&path.to_string_lossy())?;
+        let joined = engine.join(&rows, scope, from)?;
+        let _ = std::fs::remove_file(&path);
+        answer(&joined, scope)
     }
 
     /// `import`: the export format, in batches, into a store that holds
@@ -899,10 +1279,583 @@ fn write_line(conn: &mut BufReader<Stream>, value: &Value) -> io::Result<()> {
     stream.flush()
 }
 
+/// The store process as the taker of its own journal's requests: what a
+/// hook would have asked over the pipe is asked here, at the moment of
+/// the hook's event (section 22.4).
+struct Direct<'a> {
+    server: &'a Server,
+    /// The name of the entry being taken up.
+    entry: &'a str,
+    /// The moment of its event.
+    at: u64,
+    /// Set when the store was closed to a request: the entry stays.
+    closed: bool,
+}
+
+impl Asks for Direct<'_> {
+    fn ask(
+        &mut self,
+        caller: &Caller,
+        op: &str,
+        args: Value,
+    ) -> io::Result<Result<Value, mem_types::ReplyError>> {
+        let request = Request {
+            v: PROTOCOL_VERSION,
+            id: request_id(Some(self.entry), op),
+            session: caller.session.as_deref().map(Into::into),
+            step: caller.step,
+            call_id: caller.call_id.clone(),
+            op: op.to_owned(),
+            args,
+        };
+        let mut tries = 0;
+        loop {
+            let reply = self.server.request_at(0, &request, Some(self.at));
+            let error = match reply.outcome {
+                Outcome::Done(result) => return Ok(Ok(result)),
+                Outcome::Failed(error) => error,
+            };
+            if error.code != ErrorCode::Conflict {
+                return Ok(Err(error));
+            }
+            // Closed for a join, or let go of: nothing was done, and the
+            // entry is taken up when the store is open again.
+            if error.message == EXITING || error.message == JOINING {
+                self.closed = true;
+                return Err(io::Error::other(error.message));
+            }
+            // It lost its conflicts with other writers. What comes after
+            // this event must not be done before it, so it is asked again
+            // here, under the same id, and nothing else is served
+            // meanwhile; an entry that still cannot be done is dropped.
+            tries += 1;
+            if tries >= JOURNAL_TRIES {
+                return Err(io::Error::other(error.message));
+            }
+            std::thread::sleep(JOURNAL_PAUSE);
+        }
+    }
+
+    fn control(&mut self, name: &str, mut fields: Value) -> io::Result<Value> {
+        if !fields.is_object() {
+            fields = json!({});
+        }
+        fields["control"] = json!(name);
+        Ok(self.server.control(&fields))
+    }
+}
+
 /// Runs the store process of a home until it exits.
 pub fn run(home: Home) -> Result<Ended, String> {
     match Server::open(home)? {
         None => Ok(Ended::AlreadyRunning),
         Some(server) => server.serve().map(|()| Ended::Served),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PoisonError, Server, is_exiting, now_ms};
+    use crate::client::{Caller, Client};
+    use crate::home::Home;
+    use crate::journal::{self, Entry};
+    use mem_types::{ErrorCode, Outcome, PROTOCOL_VERSION, Reply, Request, RequestId, SessionId};
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn request(id: &str, op: &str, args: Value) -> Request {
+        Request {
+            v: PROTOCOL_VERSION,
+            id: RequestId::from(id.to_owned()),
+            session: None,
+            step: None,
+            call_id: None,
+            op: op.to_owned(),
+            args,
+        }
+    }
+
+    /// A store process on a store of its own, for one test.
+    fn opened(name: &str) -> (Server, PathBuf) {
+        let folder = std::env::temp_dir().join(format!(
+            "mem-serve-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        let home = Home::at(folder.clone()).expect("a store's folder");
+        let server = Server::open(home)
+            .expect("the store opens")
+            .expect("no other process holds it");
+        (server, folder)
+    }
+
+    fn stats(server: &Server) -> Value {
+        let reply = server.request_on(1, &request(&format!("s{}", now_ms()), "stats", json!({})));
+        match reply.outcome {
+            Outcome::Done(stats) => stats,
+            Outcome::Failed(error) => panic!("{error:?}"),
+        }
+    }
+
+    /// The events of one turn of a session, as its hooks would have left
+    /// them: a prompt, an action after it, and the stop.
+    fn turn_of(folder: &std::path::Path, session: &str, from_ms: u64) -> [Entry; 3] {
+        let input = |more: Value| {
+            let mut input = json!({ "session_id": session, "cwd": folder.to_string_lossy() });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                input[key] = value.clone();
+            }
+            input
+        };
+        let mut prompt = Entry::new(
+            "prompt",
+            &input(json!({ "prompt": "deploy the billing service" })),
+            json!({}),
+        );
+        let mut acted = Entry::new(
+            "post-tool",
+            &input(json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "notes.txt" },
+                "tool_use_id": "toolu_1",
+            })),
+            Value::Null,
+        );
+        let mut stop = Entry::new("stop", &input(json!({})), Value::Null);
+        prompt.at_ms = from_ms;
+        acted.at_ms = from_ms + 2_000;
+        stop.at_ms = from_ms + 5_000;
+        [prompt, acted, stop]
+    }
+
+    #[test]
+    fn r22_3_a_store_process_asked_to_leave_serves_until_the_requests_under_way_are_done() {
+        // With nothing under way it leaves at once.
+        let (idle, idle_folder) = opened("leave-idle");
+        assert!(!idle.leave());
+        assert!(idle.exiting.load(Ordering::SeqCst));
+        drop(idle);
+        let _ = std::fs::remove_dir_all(idle_folder);
+
+        let (server, folder) = opened("leave-busy");
+        let long = server.under_way();
+        // Asked while a request is under way: it says that it serves on.
+        assert!(server.leave());
+        assert!(!server.exiting.load(Ordering::SeqCst));
+        // What comes meanwhile is served, and is waited for by nobody:
+        // its end does not make the process leave, and neither does being
+        // asked again.
+        {
+            let _short = server.under_way();
+            assert_eq!(stats(&server)["process"]["program"], mem_types::PROGRAM);
+        }
+        assert!(!server.exiting.load(Ordering::SeqCst));
+        assert!(server.leave());
+        let other = server.under_way();
+        // The request that was under way at the asking is done: it leaves,
+        // whatever began after.
+        drop(long);
+        assert!(server.exiting.load(Ordering::SeqCst));
+        assert!(!server.leave());
+        drop(other);
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r22_3_a_client_is_served_by_a_store_process_that_was_asked_to_leave_and_has_not_left() {
+        let (server, folder) = opened("leave-pipe");
+        let home = Home::at(folder.clone()).expect("the home");
+        let server = Arc::new(server);
+        let serving = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || Server::serve_shared(server))
+        };
+        let connected = || {
+            (0..2400).find_map(|_| match Client::connect_running(&home) {
+                Ok(Some(client)) => Some(client),
+                _ => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    None
+                }
+            })
+        };
+        let long = server.under_way();
+        let first = connected().expect("the store process listens");
+        assert!(first.ask_to_exit().expect("an answer"), "it serves on");
+        // A client that comes after the asking is greeted and served.
+        let mut next = connected().expect("it still listens");
+        let figures = next
+            .ask(&Caller::default(), "stats", json!({}))
+            .expect("carried")
+            .expect("answered");
+        assert_eq!(figures["process"]["program"], mem_types::PROGRAM);
+        next.bye();
+        // The long request ends, and the process leaves by itself.
+        drop(long);
+        serving
+            .join()
+            .expect("the loop ended")
+            .expect("the store closed");
+        assert!(crate::pipe::connect(&folder).is_err());
+        // What reaches a store process that has let go of its store is
+        // not answered with an error for the caller to see.
+        let late = server.request_on(1, &request("late", "stats", json!({})));
+        assert!(is_exiting(&late), "{late:?}");
+        assert_eq!(server.conflicts_answered.load(Ordering::Relaxed), 0);
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r22_4_the_journal_is_taken_up_in_order_each_event_once_and_at_its_own_moment() {
+        let (server, folder) = opened("journal");
+        let at = now_ms() - 3_600_000;
+        let [prompt, acted, stop] = turn_of(&folder, "main", at);
+        // Written in another order than they happened: their names put
+        // them back.
+        for entry in [&stop, &prompt, &acted] {
+            assert!(journal::write(&folder, entry, 1 << 20).expect("written"));
+        }
+        // Another session's turn, later, of which the store has nothing.
+        for entry in &turn_of(&folder, "other", at + 60_000) {
+            assert!(journal::write(&folder, entry, 1 << 20).expect("written"));
+        }
+        // The hook of the prompt had opened the turn before its deadline
+        // passed: the store has that request already, under the id the
+        // entry gives it.
+        let mut by_hook = request(
+            &format!("{}:open-turn", prompt.id),
+            "open-turn",
+            json!({ "input_text": "deploy the billing service" }),
+        );
+        by_hook.session = Some(SessionId::from("main"));
+        let opened_turn = server.request_at(1, &by_hook, Some(at));
+        assert!(
+            matches!(opened_turn.outcome, Outcome::Done(_)),
+            "{opened_turn:?}"
+        );
+
+        server.take_up_journal();
+        assert!(!journal::any(&folder));
+        let figures = stats(&server);
+        // One turn for each session, opened once and closed: the
+        // open-turn of the first entry was the one the store already had.
+        assert_eq!(figures["turns_closed"], 2, "{figures}");
+        assert_eq!(
+            figures["process"]["journal"],
+            json!({ "waiting": 0, "taken_up": 6, "dropped": 0 }),
+            "{figures}"
+        );
+        // Each was done at the moment it happened, not when it was taken
+        // up: the store has the session's turn as opened then.
+        let heard = |session: &str| {
+            server
+                .with_engine(|engine| {
+                    let txn = engine.store.begin_read()?;
+                    let row = txn.session(&SessionId::from(session))?;
+                    let _ = txn.roll_back();
+                    Ok(row.map(|row| row.last_request.0))
+                })
+                .expect("the session is read")
+        };
+        assert_eq!(heard("main"), Some(at));
+        assert_eq!(heard("other"), Some(at + 60_000));
+        // Taking up an empty journal does nothing.
+        server.take_up_journal();
+        assert_eq!(stats(&server)["process"]["journal"]["taken_up"], 6);
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r22_1_4_a_request_asked_twice_at_once_is_done_once() {
+        // The record of a request is written after its work. Two under
+        // one id at the same moment must not both find none: the hook of
+        // an event may still be asking when the store process takes the
+        // same event up from the journal (section 22.4).
+        let (server, folder) = opened("same-id");
+        let server = Arc::new(server);
+        let open = |id: &str| {
+            let mut asked = request(
+                id,
+                "open-turn",
+                json!({ "input_text": "deploy the service" }),
+            );
+            asked.session = Some(SessionId::from("main"));
+            asked
+        };
+        let together = Arc::new(std::sync::Barrier::new(6));
+        let asking: Vec<_> = (0..6)
+            .map(|_| {
+                let (server, together, asked) = (
+                    Arc::clone(&server),
+                    Arc::clone(&together),
+                    open("j1-2-3-4:open-turn"),
+                );
+                std::thread::spawn(move || {
+                    together.wait();
+                    server.request_on(1, &asked)
+                })
+            })
+            .collect();
+        let replies: Vec<Reply> = asking
+            .into_iter()
+            .map(|one| one.join().expect("answered"))
+            .collect();
+        // Every one was given the one answer, and one turn was opened:
+        // the next to be opened is the second.
+        let turn_of = |reply: &Reply| match &reply.outcome {
+            Outcome::Done(result) => result["turn"].as_u64().expect("a turn"),
+            Outcome::Failed(error) => panic!("{error:?}"),
+        };
+        assert!(
+            replies.iter().all(|reply| turn_of(reply) == 1),
+            "{replies:?}"
+        );
+        assert_eq!(turn_of(&server.request_on(1, &open("another"))), 2);
+        // An id is held no longer than its answer takes.
+        assert!(super::lock(&server.answering).is_empty());
+
+        // Step by step: while a request is being answered, one under the
+        // same id waits, however long the first takes, and is then given
+        // the first one's answer.
+        let first = open("j5-6-7-8:open-turn");
+        let held = server.answering(&first.id).expect("an id is held");
+        let (answered, answer) = mpsc::channel();
+        let second = {
+            let (server, asked) = (Arc::clone(&server), first.clone());
+            std::thread::spawn(move || {
+                let _ = answered.send(server.request_on(1, &asked));
+            })
+        };
+        assert!(answer.recv_timeout(Duration::from_millis(400)).is_err());
+        let done = server.answer_on(1, &first, None);
+        assert_eq!(turn_of(&done), 3);
+        assert!(answer.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        let given = answer
+            .recv_timeout(Duration::from_secs(30))
+            .expect("answered once the first was");
+        assert_eq!(turn_of(&given), 3);
+        second.join().expect("ended");
+        assert_eq!(turn_of(&server.request_on(1, &open("one more"))), 4);
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r22_4_an_entry_its_hook_took_away_is_neither_taken_up_nor_dropped() {
+        let (server, folder) = opened("journal-gone");
+        // A waiting file that is gone by the time it is read: its hook
+        // came to the end of its work after all.
+        let entry = Entry::new(
+            "stop",
+            &json!({ "session_id": "main", "cwd": folder.to_string_lossy() }),
+            Value::Null,
+        );
+        let gone = journal::folder_of(&folder).join(entry.file_name());
+        assert_eq!(journal::find(&gone), journal::Found::Gone);
+        assert!(journal::write(&folder, &entry, 1 << 20).expect("written"));
+        assert_eq!(journal::find(&gone), journal::Found::Entry(entry.clone()));
+        journal::remove_entry(&folder, &entry);
+        assert!(!server.take_up_journal());
+        assert_eq!(
+            stats(&server)["process"]["journal"],
+            json!({ "waiting": 0, "taken_up": 0, "dropped": 0 })
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r22_4_an_event_is_measured_from_the_transcript_as_it_was_when_it_happened() {
+        use mem_attention::fixture::{ReplyHead, TranscriptText};
+        let (server, folder) = opened("journal-limit");
+        let transcript = folder.join("session.jsonl");
+        let mut text = TranscriptText::new();
+        std::fs::write(&transcript, text.as_bytes()).expect("the transcript");
+        let input = |more: Value| {
+            let mut input = json!({
+                "session_id": "main",
+                "cwd": folder.to_string_lossy(),
+                "transcript_path": transcript.to_string_lossy(),
+            });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                input[key] = value.clone();
+            }
+            input
+        };
+        // The prompt, with the transcript still empty.
+        let mut prompt = Entry::new(
+            "prompt",
+            &input(json!({ "prompt": "deploy the billing service" })),
+            json!({}),
+        );
+        prompt.at_ms = now_ms() - 10_000;
+        assert_eq!(prompt.transcript_len, Some(0));
+        // The model thinks, answers and stops.
+        let first = ReplyHead::new("msg_1", 600, 700);
+        text.input("deploy the billing service")
+            .thinking(&first, "Weighing the migration check.")
+            .text(&first, "Deployed.");
+        std::fs::write(&transcript, text.as_bytes()).expect("the transcript");
+        let mut stop = Entry::new("stop", &input(json!({})), Value::Null);
+        stop.at_ms = prompt.at_ms + 4_000;
+        assert_eq!(stop.transcript_len, Some(text.len() as u64));
+        // The session went on before anything was taken up: a second
+        // turn with far more thinking is in the transcript by then.
+        let second = ReplyHead::new("msg_2", 5_000, 5_100);
+        text.input("and now something else")
+            .thinking(&second, "A long thought about another thing.")
+            .text(&second, "Done too.");
+        std::fs::write(&transcript, text.as_bytes()).expect("the transcript");
+        for entry in [&prompt, &stop] {
+            assert!(journal::write(&folder, entry, 1 << 20).expect("written"));
+        }
+
+        server.take_up_journal();
+        assert_eq!(
+            stats(&server)["process"]["journal"],
+            json!({ "waiting": 0, "taken_up": 2, "dropped": 0 })
+        );
+        // The turn that was closed is the first one, with the thinking of
+        // its own reply and nothing of what came after the stop.
+        let turn = server
+            .with_engine(|engine| {
+                let txn = engine.store.begin_read()?;
+                let turn = txn.turn(mem_types::TurnNo(1))?;
+                let _ = txn.roll_back();
+                Ok(turn)
+            })
+            .expect("the turn is read")
+            .expect("the turn is there");
+        assert!(!turn.open, "{turn:?}");
+        assert_eq!(turn.first_reply, Some(1), "{turn:?}");
+        assert_eq!(turn.total_thinking, 600, "{turn:?}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r22_4_an_entry_waits_while_the_store_is_closed_and_one_that_is_no_entry_is_dropped() {
+        let (server, folder) = opened("journal-closed");
+        let [prompt, _, _] = turn_of(&folder, "main", now_ms());
+        assert!(journal::write(&folder, &prompt, 1 << 20).expect("written"));
+        // Closed for a join: nothing is asked of the store, and the entry
+        // stays where it is.
+        server.joining.store(9, Ordering::SeqCst);
+        server.take_up_journal();
+        assert_eq!(journal::waiting(&folder).len(), 1);
+        server.joining.store(0, Ordering::SeqCst);
+        server.take_up_journal();
+        assert!(!journal::any(&folder));
+        assert_eq!(stats(&server)["process"]["journal"]["taken_up"], 1);
+
+        // A file that holds no entry, an entry of an event this program
+        // does not have, and one kept past its time are dropped and
+        // counted; none of them holds up the one that follows.
+        let journal_folder = journal::folder_of(&folder);
+        std::fs::write(journal_folder.join("0000000000001-junk.json"), b"{").expect("written");
+        let mut unknown = Entry::new(
+            "no-such-event",
+            &json!({ "session_id": "main" }),
+            Value::Null,
+        );
+        unknown.at_ms = 2;
+        let [mut old, _, _] = turn_of(&folder, "old", 0);
+        old.at_ms = now_ms() - journal::KEPT_FOR_MS - 60_000;
+        let [fresh, _, _] = turn_of(&folder, "fresh", now_ms());
+        for entry in [&unknown, &old, &fresh] {
+            assert!(journal::write(&folder, entry, 1 << 20).expect("written"));
+        }
+        server.take_up_journal();
+        assert!(!journal::any(&folder));
+        assert_eq!(
+            stats(&server)["process"]["journal"],
+            json!({ "waiting": 0, "taken_up": 2, "dropped": 3 })
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn r31_2_the_export_of_a_join_waits_for_the_requests_under_way_and_closes_the_store() {
+        let folder = std::env::temp_dir().join(format!(
+            "mem-serve-barrier-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        let home = Home::at(folder.clone()).expect("a store's folder");
+        let server = Server::open(home)
+            .expect("the store opens")
+            .expect("no other process holds it");
+        let (done, is_done) = mpsc::channel::<Reply>();
+        std::thread::scope(|scope| {
+            // A request under way holds the store for reading.
+            let under_way = server.store.read().unwrap_or_else(PoisonError::into_inner);
+            scope.spawn(|| {
+                let export = request("x1", "export", json!({ "own": true }));
+                let _ = done.send(server.request_on(7, &export));
+            });
+            // The store is closed from the moment the export was asked
+            // for, and the export does not begin while that request is
+            // under way.
+            let closed = (0..2400).any(|_| {
+                let closed = server.joining.load(Ordering::SeqCst) == 7;
+                if !closed {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                closed
+            });
+            assert!(closed, "the store closes when the export is asked for");
+            assert!(is_done.recv_timeout(Duration::from_millis(300)).is_err());
+            drop(under_way);
+            let reply = is_done
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the export, once the request under way had ended");
+            assert!(matches!(reply.outcome, Outcome::Done(_)), "{reply:?}");
+        });
+        let refused = server.request_on(8, &request("x2", "stats", json!({})));
+        assert!(
+            matches!(&refused.outcome, Outcome::Failed(error) if error.code == ErrorCode::Conflict),
+            "{refused:?}"
+        );
+        // One join at a time: another connection can neither begin a join
+        // of its own nor end this one.
+        let second = server.request_on(8, &request("x3", "export", json!({ "own": true })));
+        assert!(
+            matches!(&second.outcome, Outcome::Failed(error) if error.code == ErrorCode::Conflict),
+            "{second:?}"
+        );
+        let not_theirs = server.request_on(8, &request("x4", "join-end", json!({})));
+        assert!(
+            matches!(&not_theirs.outcome, Outcome::Done(said) if said["open"] == false),
+            "{not_theirs:?}"
+        );
+        assert_eq!(server.joining.load(Ordering::SeqCst), 7);
+        // The end of the join, said by the connection that began it,
+        // opens the store for everyone.
+        let ended = server.request_on(7, &request("x5", "join-end", json!({})));
+        assert!(
+            matches!(&ended.outcome, Outcome::Done(said) if said["open"] == true),
+            "{ended:?}"
+        );
+        let open = server.request_on(8, &request("x6", "stats", json!({})));
+        assert!(matches!(open.outcome, Outcome::Done(_)), "{open:?}");
+        // Each answer that told someone to ask again was counted, and the
+        // count is among the figures of the process.
+        let Outcome::Done(stats) = &open.outcome else {
+            unreachable!("the statistics were given");
+        };
+        assert_eq!(stats["process"]["conflicts_answered"], 2, "{stats}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

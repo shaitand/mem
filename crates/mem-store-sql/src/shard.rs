@@ -84,6 +84,7 @@ use mem_types::{
     StoreResult, StoreWide, Table, TriggerRow, TriggerSpec, TriggerType, TurnNo, TurnRow, Txn,
     WeightEntry, WordKind, WordRow,
 };
+use mem_types::{LayerEntry, RecordRow, ScopeId, ScopeRow, ViewWide};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -127,6 +128,8 @@ enum WriteOp {
     Exposure(u64),
     Command(u64),
     Point(u64),
+    Layers(NodeId),
+    Records(NodeId),
 }
 
 /// Makes one recorded write on a shard.
@@ -147,6 +150,8 @@ fn apply(txn: &mut SqlTxn<'_>, op: &WriteOp) -> StoreResult<()> {
         WriteOp::Exposure(id) => txn.delete_id(Table::Exposure, *id),
         WriteOp::Command(id) => txn.delete_id(Table::Command, *id),
         WriteOp::Point(id) => txn.delete_id(Table::Point, *id),
+        WriteOp::Layers(owner) => txn.delete_layers_of(*owner),
+        WriteOp::Records(node) => txn.delete_records_of(*node),
     }
 }
 
@@ -187,6 +192,8 @@ fn on_shard_0(table: Table) -> bool {
             | Table::Pair
             | Table::Round
             | Table::Pass
+            | Table::Scope
+            | Table::ViewWide
     )
 }
 
@@ -231,6 +238,8 @@ fn key_of(row: &Row) -> Vec<Part> {
         Row::Exposure(r) => vec![n(r.id.0)],
         Row::Command(r) => vec![n(r.id.0)],
         Row::Request(r) => vec![Part::S(r.id.0.clone())],
+        Row::Layer(r) => vec![n(r.owner.0), n(r.scope.0), n(r.target.0)],
+        Row::Record(r) => vec![n(r.node.0), n(r.scope.0)],
         Row::StoreWide(_)
         | Row::Calibration(_)
         | Row::Trigger(_)
@@ -238,7 +247,9 @@ fn key_of(row: &Row) -> Vec<Part> {
         | Row::Document(_)
         | Row::Pair(_)
         | Row::Round(_)
-        | Row::Pass(_) => Vec::new(),
+        | Row::Pass(_)
+        | Row::Scope(_)
+        | Row::ViewWide(_) => Vec::new(),
     }
 }
 
@@ -562,7 +573,9 @@ impl ShardedStore {
             | Row::Document(_)
             | Row::Pair(_)
             | Row::Round(_)
-            | Row::Pass(_) => 0,
+            | Row::Pass(_)
+            | Row::Scope(_)
+            | Row::ViewWide(_) => 0,
             Row::Meta(r) => self.of_meta(&r.key),
             Row::ElementVersion(r) => self.of_version(r.id),
             Row::ElementNode(r) => self.of_node(r.node),
@@ -580,6 +593,8 @@ impl ShardedStore {
             Row::Exposure(r) => self.of_turn_or_0(r.turn),
             Row::Command(r) => self.of_turn_or_0(r.turn),
             Row::Request(r) => self.of_request(&r.id),
+            Row::Layer(r) => self.of_node(r.owner),
+            Row::Record(r) => self.of_node(r.node),
         }
     }
 
@@ -779,10 +794,19 @@ impl Store for ShardedStore {
     /// first, so that the same operation run again cannot lose the same
     /// way.
     fn begin(&self) -> StoreResult<Box<dyn Txn + '_>> {
-        let needed = self.lost().remove(&std::thread::current().id());
+        let me = std::thread::current().id();
+        let needed = self.lost().remove(&me);
         let txn = ShardedTxn::new(self, false);
-        if let Some(needed) = needed {
-            txn.take_turns(needed.into_iter())?;
+        if let Some(needed) = needed
+            && let Err(error) = txn.take_turns(needed.iter().copied())
+        {
+            // A turn was not had in time: the writer before is slow, not
+            // gone. The operation is run again, and asks for the same
+            // turns then.
+            if error == StoreError::Conflict {
+                self.lost().insert(me, needed);
+            }
+            return Err(error);
         }
         Ok(Box::new(txn))
     }
@@ -803,10 +827,22 @@ impl Store for ShardedStore {
 
     /// The greatest of what the shards would give, so that an id is new on
     /// every shard, whichever one holds the rows that carry earlier ids.
+    ///
+    /// A shard whose room for ids is used up raises its mark in a small
+    /// transaction of its own, which takes that shard's turn to write. A
+    /// thread that holds the turn on a higher shard does not stand in that
+    /// line: it would be asking out of order, for as long as any writer
+    /// waits, and the writer ahead of it there may be waiting for the turn
+    /// it holds.
     fn next_id(&self, kind: IdKind) -> StoreResult<u64> {
+        let top = self
+            .shards
+            .iter()
+            .rposition(|shard| shard.shared().queue.held_by_this_thread());
         let mut greatest = 0;
-        for shard in &self.shards {
-            greatest = greatest.max(shard.next_id(kind)?);
+        for (k, shard) in self.shards.iter().enumerate() {
+            let may_wait = top.is_none_or(|top| k >= top);
+            greatest = greatest.max(shard.next_id_in_line(kind, may_wait)?);
         }
         Ok(greatest)
     }
@@ -1568,6 +1604,96 @@ impl Txn for ShardedTxn<'_> {
     }
 
     // ----- whole tables -----
+
+    // ----- scopes (shard 0), and what a scope holds for an element (with
+    // the element) -----
+
+    fn scope(&self, id: ScopeId) -> StoreResult<Option<ScopeRow>> {
+        self.at(0, |txn| txn.scope(id))
+    }
+
+    fn scope_by_name(&self, name: &str) -> StoreResult<Option<ScopeRow>> {
+        self.at(0, |txn| txn.scope_by_name(name))
+    }
+
+    fn scopes(&self) -> StoreResult<Vec<ScopeRow>> {
+        self.at(0, |txn| txn.scopes())
+    }
+
+    fn put_scope(&mut self, row: &ScopeRow) -> StoreResult<()> {
+        if let Some(holder) = self.scope_by_name(&row.name)?
+            && holder.id != row.id
+        {
+            return Err(StoreError::Constraint(format!(
+                "the scope name {:?} is taken",
+                row.name
+            )));
+        }
+        self.put(Row::Scope(row.clone()))
+    }
+
+    fn layer(&self, scope: ScopeId, owner: NodeId, target: NodeId) -> StoreResult<Option<f64>> {
+        self.at(self.store.of_node(owner), |txn| {
+            txn.layer(scope, owner, target)
+        })
+    }
+
+    fn layer_row(&self, scope: ScopeId, owner: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        self.at(self.store.of_node(owner), |txn| txn.layer_row(scope, owner))
+    }
+
+    fn layers_of(&self, owner: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        self.at(self.store.of_node(owner), |txn| txn.layers_of(owner))
+    }
+
+    fn layers_to(&self, target: NodeId) -> StoreResult<Vec<LayerEntry>> {
+        let rows = self.all(|txn| txn.layers_to(target))?;
+        Ok(in_order(rows, |row| (row.scope, row.owner), None))
+    }
+
+    fn put_layer(&mut self, entry: &LayerEntry) -> StoreResult<()> {
+        self.put(Row::Layer(*entry))
+    }
+
+    fn delete_layers_of(&mut self, owner: NodeId) -> StoreResult<()> {
+        self.write(self.store.of_node(owner), WriteOp::Layers(owner))
+    }
+
+    fn record(&self, scope: ScopeId, node: NodeId) -> StoreResult<Option<RecordRow>> {
+        self.at(self.store.of_node(node), |txn| txn.record(scope, node))
+    }
+
+    fn records_of(&self, node: NodeId) -> StoreResult<Vec<RecordRow>> {
+        self.at(self.store.of_node(node), |txn| txn.records_of(node))
+    }
+
+    fn put_record(&mut self, row: &RecordRow) -> StoreResult<()> {
+        self.put(Row::Record(row.clone()))
+    }
+
+    fn delete_records_of(&mut self, node: NodeId) -> StoreResult<()> {
+        self.write(self.store.of_node(node), WriteOp::Records(node))
+    }
+
+    fn view_wide(&self, seat: ScopeId) -> StoreResult<Option<ViewWide>> {
+        self.at(0, |txn| txn.view_wide(seat))
+    }
+
+    fn view_wides(&self) -> StoreResult<Vec<ViewWide>> {
+        self.at(0, |txn| txn.view_wides())
+    }
+
+    fn put_view_wide(&mut self, row: &ViewWide) -> StoreResult<()> {
+        self.put(Row::ViewWide(row.clone()))
+    }
+
+    fn unviewed(&self) -> &dyn Txn {
+        self
+    }
+
+    fn unviewed_mut(&mut self) -> &mut dyn Txn {
+        self
+    }
 
     fn count(&self, table: Table) -> StoreResult<u64> {
         if on_shard_0(table) {

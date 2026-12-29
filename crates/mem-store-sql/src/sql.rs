@@ -162,6 +162,21 @@ pub(crate) struct Lookups {
     pub commands_of_turn: String,
     /// The command-log entries of a pass, by id.
     pub commands_of_pass: String,
+    /// The scope with a name.
+    pub scope_by_name: String,
+    /// The entries one scope holds for an element, by target.
+    pub layer_row: String,
+    /// The entries every scope holds for an element, by scope and target.
+    pub layers_of: String,
+    /// The entries of every scope that point at a node, by scope and
+    /// owner.
+    pub layers_to: String,
+    /// Deletes every entry every scope holds for an element.
+    pub delete_layers_of: String,
+    /// The records of an element, by scope.
+    pub records_of: String,
+    /// Deletes every record of an element.
+    pub delete_records_of: String,
 }
 
 static LOOKUPS: LazyLock<Lookups> = LazyLock::new(|| {
@@ -218,6 +233,16 @@ static LOOKUPS: LazyLock<Lookups> = LazyLock::new(|| {
         exposures_of_turn: select(Table::Exposure, "WHERE turn = ?1 ORDER BY id"),
         commands_of_turn: select(Table::Command, "WHERE turn = ?1 ORDER BY id"),
         commands_of_pass: select(Table::Command, "WHERE pass = ?1 ORDER BY id"),
+        scope_by_name: select(Table::Scope, "WHERE name = ?1"),
+        layer_row: select(
+            Table::Layer,
+            "WHERE owner = ?1 AND scope = ?2 ORDER BY target",
+        ),
+        layers_of: select(Table::Layer, "WHERE owner = ?1 ORDER BY scope, target"),
+        layers_to: select(Table::Layer, "WHERE target = ?1 ORDER BY scope, owner"),
+        delete_layers_of: format!("DELETE FROM {} WHERE owner = ?1", name(Table::Layer)),
+        records_of: select(Table::Record, "WHERE node = ?1 ORDER BY scope"),
+        delete_records_of: format!("DELETE FROM {} WHERE node = ?1", name(Table::Record)),
     }
 });
 
@@ -268,6 +293,13 @@ pub(crate) fn keyed_statements() -> Vec<&'static str> {
             &l.exposures_of_turn,
             &l.commands_of_turn,
             &l.commands_of_pass,
+            &l.scope_by_name,
+            &l.layer_row,
+            &l.layers_of,
+            &l.layers_to,
+            &l.delete_layers_of,
+            &l.records_of,
+            &l.delete_records_of,
         ]
         .map(String::as_str),
     );

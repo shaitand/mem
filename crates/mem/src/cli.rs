@@ -34,30 +34,59 @@ For the model (each is also a tool of the tool server):
   mem list [--page N]
   mem pending
   mem rate worse|usual|better
+  mem amend ID RESPONSE NOTE... [--turn tN]   judge an answer the memory showed
+                                        you to look back at: the answer that was
+                                        true, and what you did or why it had no
+                                        bearing
   mem index PATH [--remove]
   mem idle begin|next|keep ID|end
+  mem scope [use [NAME]...]             the scopes this session loads; use with no
+                                        name gives the stack back to the project.
+                                        At the command line a name may carry a
+                                        mode (NAME:MODE); the tool takes names only
+  mem merge KEEP DROP [any field of write except --kind and --scope]
+  mem why ID [tN]
+  write and revise take --scope NAME, write takes --shadows ID, and look, list
+  and search take --all (every scope of the store)
 
 For the harness:
   mem open-turn --input-text TEXT [--input-id ID]
   mem point prompt | mem point action NAME [--args JSON]
   mem shown POINT
-  mem acted NAME [--args JSON]
+  mem acted NAME [--args JSON] [--failed]
   mem report --json JSON
   mem close-turn
   mem end-session
-  mem idle run
-  mem hook prompt|pre-tool|post-tool|stop|session-end    (reads the hook's input)
+  mem idle run | mem idle due
+  mem hook prompt|pre-tool|post-tool|post-tool-failure|stop|session-end
+                                                         (reads the hook's input)
   mem mcp                                                (the tool server)
 
 For the user:
-  mem store [project|common]   which store this project uses, or a change of it
+  mem store                    which store this project uses, its scope and its stack
+  mem store common | project   load the scope `global` in this project, or stop
+  mem store use NAME|PATH      keep this project in an alternate store, apart
+  mem store shared             bring it back to the shared store
+  mem store join [own|common]  bring a store from before scopes into the shared store
+  mem scope add NAME [ABOUT...] [--parent NAME]... [--mode read|weights|full]
+  mem scope about NAME TEXT... | mem scope mode NAME read|weights|full
+  mem scope default [NAME[:MODE]]...    this project's default stack
+  mem scope write [NAME]                where this project's new elements go
+  mem scope agent AGENT [NAME[:MODE]]...  what an agent loads before the default
+  outside a session, --seat NAME gives the scope a command is read and written in
+  mem idle drive [-- PROGRAM [ARGUMENT]...]
+                          run a model headless to make the idle pass, when one
+                          is due; what `idle_command` is set to by one who
+                          wants that at the end of each session
   mem serve [--stop]      the store process; it is started when needed
   mem stats | health | config | recompute
   mem backup [PATH] | export PATH | import PATH
 
 Any operation also takes --json JSON, its arguments as one object ('-' reads them
-from the input). Each project has a store of its own under the folder MEM_STORES
-names; MEM_HOME names one store for everything. MEM_SESSION names the session.";
+from the input). The stores are under the folder MEM_STORES names: the shared
+store, in which each project is a scope, and any alternate stores. MEM_HOME names
+one store outright. MEM_SESSION names the session, MEM_SCOPES the scopes it loads
+before the project's, and MEM_AGENT the agent where no hook reports one.";
 
 fn type_of(schema: Option<&Value>, key: &str) -> Option<String> {
     schema?["properties"][key]["type"]
@@ -181,6 +210,14 @@ pub fn arguments(op: Operation, words: &[String]) -> Result<Value, String> {
         let Some(key) = places.get(number).or(places.last()) else {
             return Err(format!("`{op}` takes no `{word}`"));
         };
+        if type_of(schema, key).as_deref() == Some("array") {
+            // A place that takes a list takes every word given at it.
+            match args.entry((*key).to_owned()).or_insert_with(|| json!([])) {
+                Value::Array(items) => items.push(json!(word)),
+                _ => return Err(format!("`{op}` takes no `{word}`")),
+            }
+            continue;
+        }
         if number >= places.len() {
             // Words past the last place belong to it: `mem search two words`.
             if let Some(Value::String(text)) = args.get_mut(*key) {
@@ -208,13 +245,108 @@ fn working_folder() -> Option<String> {
 /// Runs one operation against the store process and prints its result.
 /// Gives the exit code.
 fn operation(op: Operation, words: &[String]) -> i32 {
-    let mut args = match arguments(op, words) {
-        Ok(args) => args,
+    match arguments(op, words) {
+        Ok(args) => ask(op, args),
         Err(message) => {
             eprintln!("mem {op}: {message}");
-            return 2;
+            2
         }
+    }
+}
+
+/// The user's forms of `mem scope` (section 31.10). `default`, `write`
+/// and `agent` set what the project keeps for itself, and are answered
+/// here. `add`, `about` and `mode` change a scope of the store. Anything
+/// else is the command as the model has it.
+fn scope_command(words: &[String]) -> i32 {
+    let plain: Vec<&str> = words.iter().map(String::as_str).collect();
+    let taken = |at: usize| plain.get(at).filter(|word| !word.starts_with("--"));
+    match plain.first().copied() {
+        Some("default" | "write" | "agent") => match crate::home::project_command(&plain, None) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(message) => {
+                eprintln!("mem scope: {message}");
+                2
+            }
+        },
+        Some(cmd @ ("add" | "about" | "mode")) => {
+            let Some(name) = taken(1) else {
+                eprintln!("mem scope {cmd}: the scope's name is missing");
+                return 2;
+            };
+            let mut args = json!({ "cmd": cmd, "name": name });
+            let mut said: Vec<&str> = Vec::new();
+            let mut parents: Vec<&str> = Vec::new();
+            let mut at = 2;
+            while at < plain.len() {
+                let word = plain[at];
+                at += 1;
+                match word {
+                    "--about" | "--mode" | "--parent" | "--seat" => {
+                        let Some(value) = taken(at) else {
+                            eprintln!("mem scope {cmd}: {word} takes a value");
+                            return 2;
+                        };
+                        at += 1;
+                        match word {
+                            "--parent" => parents.extend(value.split(',')),
+                            _ => args[&word[2..]] = json!(value),
+                        }
+                    }
+                    _ if word.starts_with("--") => {
+                        eprintln!("mem scope {cmd}: {word} is not known");
+                        return 2;
+                    }
+                    _ => said.push(word),
+                }
+            }
+            match (cmd, said.as_slice()) {
+                ("mode", [mode]) => args["mode"] = json!(mode),
+                ("about", [_, ..]) => args["about"] = json!(said.join(" ")),
+                ("add", [_, ..]) if args.get("about").is_none() => {
+                    args["about"] = json!(said.join(" "));
+                }
+                (_, []) => {}
+                _ => {
+                    eprintln!("mem scope {cmd}: too many words; `mem help` shows the form");
+                    return 2;
+                }
+            }
+            if !parents.is_empty() {
+                args["parents"] = json!(parents);
+            }
+            ask(Operation::Scope, args)
+        }
+        _ => operation(Operation::Scope, words),
+    }
+}
+
+/// `mem store` (section 31.2).
+fn store_command(words: &[String]) -> i32 {
+    let plain: Vec<&str> = words.iter().map(String::as_str).collect();
+    let outcome = match plain.as_slice() {
+        ["join"] => crate::join::run(None, None),
+        ["join", word] => crate::join::run(None, Some(word)),
+        _ => crate::home::store_command(&plain, None, crate::home::Asker::User),
     };
+    match outcome {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(message) => {
+            eprintln!("mem store: {message}");
+            2
+        }
+    }
+}
+
+/// Asks the store process for one operation and prints its result. Gives
+/// the exit code.
+fn ask(op: Operation, mut args: Value) -> i32 {
     let home = match Home::from_env() {
         Ok(home) => home,
         Err(message) => {
@@ -253,6 +385,13 @@ fn operation(op: Operation, words: &[String]) -> i32 {
         && let Some(folder) = working_folder()
     {
         args["working_folder"] = json!(folder);
+    }
+    // Where the session sits, and what the project says of writing.
+    crate::home::seat_args(&mut args, op.as_str(), None, None);
+    // A command of the model's given outside any session is read and
+    // written in the project's own place, unless it says where.
+    if caller.session.is_none() && op.audience() == Audience::Model {
+        crate::home::seat_outside_session(&mut args, None);
     }
     if op == Operation::CloseTurn
         && args.get("checks").is_none()
@@ -310,7 +449,11 @@ fn serve_command(words: &[String]) -> i32 {
     if words.iter().any(|word| word == "--stop") {
         return match Client::connect_running(&home) {
             Ok(Some(client)) => {
-                let _ = client.ask_to_exit();
+                if client.ask_to_exit().unwrap_or(false) {
+                    eprintln!(
+                        "mem serve: the store process has a request under way and leaves when it is done"
+                    );
+                }
                 0
             }
             Ok(None) | Err(_) => 0,
@@ -347,16 +490,9 @@ pub fn run(words: &[String]) -> i32 {
             0
         }
         "serve" => serve_command(rest),
-        "store" => match crate::home::store_command(rest.first().map(String::as_str), None) {
-            Ok(text) => {
-                println!("{text}");
-                0
-            }
-            Err(message) => {
-                eprintln!("mem store: {message}");
-                2
-            }
-        },
+        "store" => store_command(rest),
+        "scope" => scope_command(rest),
+        "idle" if rest.first().is_some_and(|word| word == "drive") => crate::drive::run(&rest[1..]),
         "mcp" => mcp::run(),
         "hook" => hook::run(rest),
         name => match Operation::from_name(name) {

@@ -15,7 +15,7 @@ use crate::Env;
 use crate::attribution::{attribute_turn, step_of_reply, take_turn_report};
 use crate::context::{PointMeaning, prepare_point};
 use crate::fade::{FadeOutcome, fade_in_turn};
-use crate::frames::{idle_due_frame, rate_frame};
+use crate::frames::{answers_frame, idle_due_frame, rate_frame};
 use crate::offer::{PointInput, PointOutcome, confirm_shown, make_point};
 use crate::pruning::all_element_nodes;
 use crate::query::{LookOutcome, look_element};
@@ -23,14 +23,17 @@ use crate::records::Origin;
 use crate::responses::{FileCheck, ResponseInput, apply_response};
 use crate::round_close::{RoundOutcome, close_round};
 use crate::rows;
+use crate::scopes::{self, Held, Named};
 use crate::transaction::{self, IdPool};
 use crate::turn_close::{CloseInput, CloseOutcome, close_turn};
 use crate::versions::{WriteInput, WriteOutcome, apply_write, prepare_write};
+use crate::view::ViewTxn;
+use crate::{lookback, notice};
 use mem_types::{
     ActionArg, ActionRecord, AttentionReport, CommandId, CommandRecord, ElementId, ElementState,
     ErrorCode, IdKind, IdRef, MemError, MemResult, NodeId, OccasionId, PassId, PointId, PointKind,
-    Rating, RequestId, RoundId, RoundRow, SessionId, SessionRow, Store, TurnNo, TurnRow, Txn,
-    WallMs,
+    Rating, RequestId, RoundId, RoundRow, ScopeId, ScopeRow, SessionId, SessionRow, StackEntry,
+    Store, TurnNo, TurnRow, Txn, View, WallMs,
 };
 use std::collections::BTreeMap;
 
@@ -73,6 +76,16 @@ pub struct OpenTurn {
     /// Whether the turn is opened by a `T_CALLS` cut: the same input goes
     /// on.
     pub cut: bool,
+    /// The stack the client names for the turn (section 31.2): the names
+    /// of `MEM_SCOPES`, of `stack_by_agent` and of the project's default
+    /// stack, in that order. With none the session keeps the seat it has;
+    /// a new session sits in the root.
+    pub stack: Option<Vec<Named>>,
+    /// Whether the turn is opened at a prompt: an input of the user's the
+    /// client announces. A stack the session asked for with `scope use` is
+    /// taken at its next prompt and at no other opening of a turn: not at
+    /// a cut, and not where a command opens one (section 31.2).
+    pub prompt: bool,
 }
 
 /// What opening a turn did.
@@ -86,6 +99,9 @@ pub struct Opened {
     pub closed_before: Option<CloseOutcome>,
     /// The close of a round of the session left unrated, if there was one.
     pub round_closed_before: Option<RoundOutcome>,
+    /// The names of the stack that were left out, each with why (section
+    /// 31.2). The hook log says so; nothing fails.
+    pub left_out: Vec<String>,
 }
 
 /// A point as the client prints it.
@@ -129,6 +145,10 @@ pub struct Engine<'a> {
     pub store: &'a dyn Store,
     /// The chosen values, the meaning component and the word rules.
     pub env: Env<'a>,
+    /// The seat of a command given outside any session.
+    outside: ScopeId,
+    /// Whether every element of the store is shown (section 31.3).
+    all: bool,
 }
 
 fn no_element() -> MemError {
@@ -163,6 +183,7 @@ fn log_command(
     seq_read: u64,
 ) -> MemResult<()> {
     txn.put_command(&CommandRecord {
+        seat: rows::seat(txn),
         id: CommandId(ids.take(IdKind::Command)?),
         request: call.request.clone(),
         session: session.cloned(),
@@ -173,15 +194,211 @@ fn log_command(
         op: op.to_owned(),
         action,
         names,
+        ended: Vec::new(),
         seq_read,
     })?;
     Ok(())
 }
 
+/// Writes the entry of a command of a turn that ends elements it does not
+/// name: a merge, which operates on the element kept (section 32.4).
+#[allow(clippy::too_many_arguments)] // The fields of the record.
+fn log_ending(
+    txn: &mut dyn Txn,
+    ids: &mut IdPool<'_>,
+    session: Option<&SessionId>,
+    turn: TurnNo,
+    call: &CallRef,
+    op: &str,
+    names: Vec<NodeId>,
+    ended: Vec<NodeId>,
+    seq_read: u64,
+) -> MemResult<()> {
+    txn.put_command(&CommandRecord {
+        seat: rows::seat(txn),
+        id: CommandId(ids.take(IdKind::Command)?),
+        request: call.request.clone(),
+        session: session.cloned(),
+        turn: Some(turn),
+        pass: None,
+        reply: call.reply,
+        call_id: call.call_id.clone(),
+        op: op.to_owned(),
+        action: false,
+        names,
+        ended,
+        seq_read,
+    })?;
+    Ok(())
+}
+
+/// Whose view a transaction reads and writes through (section 31.2).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Who<'s> {
+    /// The session's.
+    Session(&'s SessionId),
+    /// The session's, or with no session that of a command of the user's
+    /// given outside any: the engine's own seat, held to no mode.
+    Maybe(Option<&'s SessionId>),
+    /// That of the session the turn belongs to.
+    Turn(TurnNo),
+    /// That of the session the point was made for.
+    Point(PointId),
+    /// That of the open idle pass where the pass is the caller's own; with
+    /// none open, or one that is another session's, as `Maybe`. A pass has
+    /// the view of the session that began it (section 31.6) and lends it to
+    /// no other session's commands.
+    InPass(Option<&'s SessionId>),
+    /// That of the open idle pass, whoever calls: for what is done to the
+    /// pass itself. With none open, as `Maybe`.
+    Pass(Option<&'s SessionId>),
+    /// A seat given outright, with the stack that holds it.
+    Seat(ScopeId, &'s [StackEntry]),
+}
+
 impl<'a> Engine<'a> {
     /// An engine over a store.
     pub fn new(store: &'a dyn Store, env: Env<'a>) -> Self {
-        Engine { store, env }
+        Engine {
+            store,
+            env,
+            outside: ScopeId::ROOT,
+            all: false,
+        }
+    }
+
+    /// The same engine showing every element of the store: the `all` of
+    /// `look`, `list` and `search` (section 31.3). An element outside the
+    /// view is marked with its scope, and is read and nothing more.
+    pub fn showing_all(&self) -> Engine<'a> {
+        Engine {
+            store: self.store,
+            env: self.env,
+            outside: self.outside,
+            all: true,
+        }
+    }
+
+    /// The same engine for a command of the user's given outside any
+    /// session, seated where the command says (section 31.2).
+    pub fn seated(&self, seat: ScopeId) -> Engine<'a> {
+        Engine {
+            store: self.store,
+            env: self.env,
+            outside: seat,
+            all: self.all,
+        }
+    }
+
+    /// The seat a command given outside any session is read in.
+    pub fn outside(&self) -> ScopeId {
+        self.outside
+    }
+
+    /// The scope with a name, or the refusal `unknown_scope`. `global` and
+    /// a project's scope are made the first time they are named.
+    pub fn scope_named(&self, name: &str) -> MemResult<ScopeRow> {
+        let found = self.read(|txn| Ok(scopes::Scopes::read(txn)?.named(name).cloned()))?;
+        match found {
+            Some(row) => Ok(row),
+            None => self
+                .run(|txn, _| scopes::ensure(txn, self.env.config, name))?
+                .ok_or_else(|| {
+                    MemError::refused(
+                        ErrorCode::UnknownScope,
+                        format!("the store has no scope named {name:?}"),
+                    )
+                }),
+        }
+    }
+
+    /// The view a transaction is read through; nothing where the store is
+    /// read as it stands (section 31.12, rule 21).
+    fn view_for(&self, txn: &dyn Txn, who: Who<'_>) -> MemResult<Option<View>> {
+        Ok(self.view_of(txn, who)?.map(|mut view| {
+            view.all = self.all;
+            view
+        }))
+    }
+
+    fn view_of(&self, txn: &dyn Txn, who: Who<'_>) -> MemResult<Option<View>> {
+        let of_session = |session: Option<&SessionId>| -> MemResult<Option<View>> {
+            let row = match session {
+                Some(session) => txn.session(session)?,
+                None => None,
+            };
+            match row {
+                Some(row) => scopes::view_of(txn, &self.env, row.seat, Held::ByStack(&row.stack)),
+                None => scopes::view_of(txn, &self.env, self.outside, Held::Free),
+            }
+        };
+        let of_pass = |pass: &mem_types::PassRow| -> MemResult<Option<View>> {
+            let stack = match &pass.session {
+                Some(session) => txn.session(session)?.map(|row| row.stack),
+                None => None,
+            };
+            match &stack {
+                Some(stack) => scopes::view_of(txn, &self.env, pass.seat, Held::ByStack(stack)),
+                None => scopes::view_of(txn, &self.env, pass.seat, Held::Free),
+            }
+        };
+        match who {
+            Who::Session(session) => of_session(Some(session)),
+            Who::Maybe(session) => of_session(session),
+            Who::Turn(turn) => {
+                let session = txn.turn(turn)?.map(|row| row.session);
+                of_session(session.as_ref())
+            }
+            Who::Point(point) => {
+                let session = match txn.point(point)? {
+                    Some(point) => txn.turn(point.turn)?.map(|row| row.session),
+                    None => None,
+                };
+                of_session(session.as_ref())
+            }
+            Who::InPass(session) => match txn.open_pass()? {
+                Some(pass) if pass.session.as_ref() == session => of_pass(&pass),
+                _ => of_session(session),
+            },
+            Who::Pass(session) => match txn.open_pass()? {
+                Some(pass) => of_pass(&pass),
+                None => of_session(session),
+            },
+            Who::Seat(seat, stack) => scopes::view_of(txn, &self.env, seat, Held::ByStack(stack)),
+        }
+    }
+
+    /// Runs one operation as one transaction, read and written through the
+    /// view of whoever it is for.
+    pub(crate) fn run_as<T>(
+        &self,
+        who: Who<'_>,
+        mut work: impl FnMut(&mut dyn Txn, &mut IdPool<'_>) -> MemResult<T>,
+    ) -> MemResult<T> {
+        let mut ids = IdPool::new(self.store);
+        transaction::run(self.store, self.env.config, &mut ids, |txn, ids| match self
+            .view_for(txn, who)?
+        {
+            Some(view) => work(&mut ViewTxn::new(txn, view), ids),
+            None => work(txn, ids),
+        })
+    }
+
+    /// Reads, through the view of whoever it is for, without changing
+    /// anything.
+    pub(crate) fn read_as<T>(
+        &self,
+        who: Who<'_>,
+        work: impl FnOnce(&dyn Txn) -> MemResult<T>,
+    ) -> MemResult<T> {
+        let mut txn = self.store.begin_read()?;
+        let result = match self.view_for(txn.as_ref(), who) {
+            Ok(Some(view)) => work(&ViewTxn::new(txn.as_mut(), view)),
+            Ok(None) => work(txn.as_ref()),
+            Err(error) => Err(error),
+        };
+        let _ = txn.roll_back();
+        result
     }
 
     fn run<T>(
@@ -231,7 +448,7 @@ impl<'a> Engine<'a> {
             Ok(stale)
         })?;
         for turn in &stale {
-            self.close_turn_number(*turn, true, BTreeMap::new())?;
+            self.close_turn_number(*turn, true, false, BTreeMap::new())?;
         }
         let gone: Vec<SessionId> = self.read(|txn| {
             Ok(txn
@@ -270,7 +487,8 @@ impl<'a> Engine<'a> {
                 _ => false,
             };
         if let Some(open) = before.as_ref().and_then(|row| row.open_turn) {
-            let closed = self.close_turn_number(open, false, BTreeMap::new())?;
+            // The user spoke before the model had finished (section 32.1).
+            let closed = self.close_turn_number(open, false, !same_input, BTreeMap::new())?;
             opened.closed_before = Some(closed.turn);
             opened.round_closed_before = closed.round;
         }
@@ -293,10 +511,59 @@ impl<'a> Engine<'a> {
             }))
         })?;
         if let Some(round) = unrated {
-            opened.round_closed_before =
-                Some(self.run(|txn, _| close_round(txn, &self.env, round.id, None))?);
+            opened.round_closed_before = Some(self.run_as(Who::Session(session), |txn, _| {
+                close_round(txn, &self.env, round.id, None)
+            })?);
         }
-        let (turn, round) = self.run(|txn, ids| {
+        // The stack is read at the prompt point and holds for the turn
+        // (section 31.2). One given by the session's own `scope use` comes
+        // before the one the client sends, and holds for the session; with
+        // neither the session keeps the seat it has.
+        let next = before
+            .as_ref()
+            .and_then(|row| row.next_stack.clone())
+            .filter(|_| input.prompt && !same_input);
+        let took_own = next.is_some();
+        let keeps_own = took_own || before.as_ref().is_some_and(|row| row.own_stack);
+        let asked: Option<Vec<Named>> = match next {
+            Some(next) => Some(self.read(|txn| {
+                let scopes = scopes::Scopes::read(txn)?;
+                Ok(next
+                    .iter()
+                    .map(|entry| Named {
+                        name: scopes.name_of(entry.scope),
+                        mode: entry.mode,
+                    })
+                    .collect())
+            })?),
+            None if same_input || keeps_own => None,
+            None => input.stack.clone(),
+        };
+        let seating = match &asked {
+            Some(names) => self.run(|txn, _| scopes::seat_of(txn, config, names))?,
+            None => scopes::Seating {
+                seat: before.as_ref().map_or(ScopeId::ROOT, |row| row.seat),
+                stack: before
+                    .as_ref()
+                    .map(|row| row.stack.clone())
+                    .unwrap_or_default(),
+                left_out: Vec::new(),
+            },
+        };
+        opened.left_out.clone_from(&seating.left_out);
+        // What a round measured is applied in the seat it was measured in:
+        // a round still open when the seat changes closes first, unrated.
+        if let Some(row) = &before
+            && row.seat != seating.seat
+            && opened.round_closed_before.is_none()
+            && let Some(round) = row.open_round
+            && self.read(|txn| Ok(txn.round(round)?.is_some_and(|round| !round.closed)))?
+        {
+            opened.round_closed_before = Some(self.run_as(Who::Session(session), |txn, _| {
+                close_round(txn, &self.env, round, None)
+            })?);
+        }
+        let (turn, round) = self.run_as(Who::Seat(seating.seat, &seating.stack), |txn, ids| {
             let number = TurnNo(ids.take(IdKind::Turn)?);
             let wide = rows::store_wide(txn, config)?;
             let now = wide.now();
@@ -305,6 +572,13 @@ impl<'a> Engine<'a> {
                 ..SessionRow::default()
             });
             row.ended = false;
+            row.seat = seating.seat;
+            row.stack.clone_from(&seating.stack);
+            // One not taken yet waits for the session's next prompt.
+            if took_own {
+                row.next_stack = None;
+            }
+            row.own_stack = keeps_own;
             row.turn_count = row.turn_count.saturating_add(1);
             row.open_turn = Some(number);
             row.last_turn = Some(number);
@@ -338,6 +612,11 @@ impl<'a> Engine<'a> {
                 input_text: input.input_text.clone(),
                 open: true,
                 first_reply: input.first_reply,
+                seat: seating.seat,
+                // A notice, or a turn a command opened after the input's
+                // own turn had closed, carries no words of the user's.
+                unspoken: (!input.prompt && !input.cut)
+                    || notice::is_notice(&input.input_text, &config.notice_prefixes),
                 ..TurnRow::default()
             })?;
             // Leases that end at this round end; a `standing` element that
@@ -385,7 +664,7 @@ impl<'a> Engine<'a> {
     ) -> MemResult<PointShown> {
         let meaning = self.meaning_of(turn)?;
         let config = self.env.config;
-        self.run(|txn, ids| {
+        self.run_as(Who::Turn(turn), |txn, ids| {
             let outcome = make_point(
                 txn,
                 &self.env,
@@ -408,6 +687,24 @@ impl<'a> Engine<'a> {
                     u64::try_from(round.turns.len()).unwrap_or(u64::MAX) >= config.n_round
                 });
                 if last_of_round {
+                    // Before the question, the answers of the round the
+                    // memory has reason to doubt (section 14.1).
+                    if let Some(session) = txn.session(&row.session)? {
+                        let found = lookback::doubts(txn, &self.env, &session)?;
+                        if !found.is_empty() {
+                            let most = usize::try_from(config.look_back).unwrap_or(usize::MAX);
+                            let lines: Vec<String> =
+                                found.iter().take(most).map(lookback::Doubt::line).collect();
+                            frames.push(answers_frame(&lines, found.len() - lines.len()));
+                            let listed = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+                            if let Some(mut round) = txn.round(row.round)?
+                                && listed > round.answers_listed
+                            {
+                                round.answers_listed = listed;
+                                txn.put_round(&round)?;
+                            }
+                        }
+                    }
                     frames.push(rate_frame());
                 }
                 if crate::idle::due(txn, &self.env, Some(&row.session))? {
@@ -425,13 +722,13 @@ impl<'a> Engine<'a> {
 
     /// Confirms that the client printed the lines of a point (section 9.4).
     pub fn shown(&self, point: PointId) -> MemResult<()> {
-        self.run(|txn, _| confirm_shown(txn, point))
+        self.run_as(Who::Point(point), |txn, _| confirm_shown(txn, point))
     }
 
     /// Takes in an attention report for the session's open turn (section
     /// 11): elements come into hand.
     pub fn report(&self, session: &SessionId, report: &AttentionReport) -> MemResult<()> {
-        self.run(|txn, ids| {
+        self.run_as(Who::Session(session), |txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
             take_turn_report(txn, &self.env, ids, &mut turn, report)?;
             txn.put_turn(&turn)?;
@@ -464,6 +761,8 @@ impl<'a> Engine<'a> {
                     .unwrap_or_default(),
                 working_folder: None,
                 cut: true,
+                stack: None,
+                prompt: false,
             };
             let segment = turn.segment.saturating_add(1);
             let opened = self.open_turn(session, &cut)?;
@@ -477,10 +776,11 @@ impl<'a> Engine<'a> {
             turn = self.read(|txn| open_turn_row(txn, session))?;
         }
         let number = turn.number;
-        let action = self.run(|txn, ids| {
+        let action = self.run_as(Who::Session(session), |txn, ids| {
             let mut row = txn.turn(number)?.ok_or_else(no_session)?;
             row.action_count = row.action_count.saturating_add(1);
             let action = ActionRecord {
+                failed: false,
                 turn: number,
                 index: row.action_count,
                 name: name.to_owned(),
@@ -530,11 +830,13 @@ impl<'a> Engine<'a> {
     }
 
     /// Notes that an action happened (`acted`).
-    pub fn acted(&self, turn: TurnNo, index: u32) -> MemResult<()> {
-        self.run(|txn, _| {
+    pub fn acted(&self, turn: TurnNo, index: u32, failed: bool) -> MemResult<()> {
+        self.run_as(Who::Turn(turn), |txn, _| {
             for mut action in txn.actions_of_turn(turn)? {
                 if action.index == index && !action.acted {
                     action.acted = true;
+                    // What the harness reports of it (section 32.1).
+                    action.failed = failed;
                     txn.put_action(&action)?;
                 }
             }
@@ -553,7 +855,7 @@ impl<'a> Engine<'a> {
         names: &[NodeId],
         call: &CallRef,
     ) -> MemResult<()> {
-        self.run(|txn, ids| {
+        self.run_as(Who::Session(session), |txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
             let seq = rows::store_wide(txn, self.env.config)?.seq;
             log_command(
@@ -606,24 +908,29 @@ impl<'a> Engine<'a> {
             }
             other => other,
         };
-        let (occasions, turn, last) = self.run(|txn, ids| {
+        let (occasions, turn, last) = self.run_as(Who::Session(session), |txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
             let row = txn.session(session)?.ok_or_else(no_session)?;
+            // Each element once, however often it is named.
+            let mut named: Vec<(ElementId, NodeId)> = Vec::new();
+            for id in elements {
+                let (node, _) = rows::resolve_element(txn, *id).map_err(|e| about(*id, e))?;
+                if !named.iter().any(|(_, held)| *held == node.node) {
+                    named.push((*id, node.node));
+                }
+            }
             let mut given = input.clone();
+            given.together = u32::try_from(named.len()).unwrap_or(u32::MAX);
             given.step = given
                 .step
                 .or_else(|| step_of_reply(turn.first_reply, call.reply));
             let mut nodes: Vec<NodeId> = Vec::new();
             let mut occasions = Vec::new();
-            for id in elements {
-                let (node, _) = rows::resolve_element(txn, *id).map_err(|e| about(*id, e))?;
-                if nodes.contains(&node.node) {
-                    continue;
-                }
-                let occasion = apply_response(txn, &self.env, ids, &turn, &row, node.node, &given)
-                    .map_err(|e| about(*id, e))?;
+            for (id, node) in named {
+                let occasion = apply_response(txn, &self.env, ids, &turn, &row, node, &given)
+                    .map_err(|e| about(id, e))?;
                 occasions.push(occasion);
-                nodes.push(node.node);
+                nodes.push(node);
             }
             let last = nodes.last().copied().ok_or_else(no_element)?;
             let seq = rows::store_wide(txn, self.env.config)?.seq;
@@ -647,6 +954,80 @@ impl<'a> Engine<'a> {
         Ok((occasions, point))
     }
 
+    /// `mem amend` (section 14.1): the model's judgment of an answer it
+    /// gave earlier in the round. In an open turn the command is logged,
+    /// so the thought of the step that made it counts on the element.
+    pub fn amend(
+        &self,
+        session: &SessionId,
+        id: ElementId,
+        of_turn: Option<TurnNo>,
+        response: mem_types::Response,
+        note: Option<&str>,
+        call: &CallRef,
+    ) -> MemResult<lookback::Judgment> {
+        self.run_as(Who::Session(session), |txn, ids| {
+            let row = txn.session(session)?.ok_or_else(no_session)?;
+            let (node, _) = rows::resolve_element(txn, id)?;
+            let mut open = match row.open_turn {
+                Some(number) => txn.turn(number)?.filter(|turn| turn.open),
+                None => None,
+            };
+            let step = open
+                .as_ref()
+                .and_then(|turn| step_of_reply(turn.first_reply, call.reply));
+            let judgment = lookback::judge(
+                txn,
+                &self.env,
+                ids,
+                &row,
+                open.as_ref(),
+                node.node,
+                of_turn,
+                response,
+                note,
+                step,
+            )?;
+            if let Some(turn) = open.as_mut() {
+                let seq = rows::store_wide(txn, self.env.config)?.seq;
+                log_command(
+                    txn,
+                    ids,
+                    Some(session),
+                    Some(turn.number),
+                    None,
+                    call,
+                    "amend",
+                    false,
+                    vec![node.node],
+                    seq,
+                )?;
+                attribute_turn(txn, &self.env, ids, turn)?;
+                txn.put_turn(turn)?;
+            }
+            Ok(judgment)
+        })
+    }
+
+    /// How many times running each of these elements stands answered
+    /// `not_applicable` in the session's seat (section 12).
+    pub fn na_runs(
+        &self,
+        session: &SessionId,
+        elements: &[ElementId],
+    ) -> MemResult<Vec<(ElementId, u64)>> {
+        self.read_as(Who::Session(session), |txn| {
+            let mut runs: Vec<(ElementId, u64)> = Vec::new();
+            for id in elements {
+                let (node, version) = rows::resolve_element(txn, *id)?;
+                if !runs.iter().any(|(held, _)| *held == version.id) {
+                    runs.push((version.id, node.na_run));
+                }
+            }
+            Ok(runs)
+        })
+    }
+
     /// `mem look` on an element: exposure, and a `fetched` occasion where
     /// it has none in the turn.
     pub fn look(
@@ -655,7 +1036,7 @@ impl<'a> Engine<'a> {
         id: ElementId,
         call: &CallRef,
     ) -> MemResult<LookOutcome> {
-        self.run(|txn, ids| {
+        self.run_as(Who::Session(session), |txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
             let step = step_of_reply(turn.first_reply, call.reply);
             let origin = Origin {
@@ -691,7 +1072,7 @@ impl<'a> Engine<'a> {
         call: &CallRef,
     ) -> MemResult<WriteOutcome> {
         let prepared = prepare_write(&self.env, input)?;
-        self.run(|txn, ids| {
+        self.run_as(Who::Maybe(session), |txn, ids| {
             let open = match session {
                 Some(session) => open_turn_row(txn, session).ok(),
                 None => None,
@@ -731,7 +1112,7 @@ impl<'a> Engine<'a> {
         id: ElementId,
         call: &CallRef,
     ) -> MemResult<FadeOutcome> {
-        self.run(|txn, ids| {
+        self.run_as(Who::Session(session), |txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
             let (node, _) = rows::resolve_element(txn, id)?;
             rows::require_live(&node)?;
@@ -768,7 +1149,7 @@ impl<'a> Engine<'a> {
         let config = self.env.config;
         let refuse =
             || MemError::refused(ErrorCode::NoRoundToRate, "there is no round to rate now");
-        self.run(|txn, _| {
+        self.run_as(Who::Session(session), |txn, _| {
             let row = txn.session(session)?.ok_or_else(refuse)?;
             let mut round = row
                 .open_round
@@ -796,6 +1177,7 @@ impl<'a> Engine<'a> {
         &self,
         turn: TurnNo,
         abandoned: bool,
+        cut_in: bool,
         file_checks: BTreeMap<NodeId, FileCheck>,
     ) -> MemResult<Closed> {
         let meaning = self.meaning_of(turn)?;
@@ -803,9 +1185,12 @@ impl<'a> Engine<'a> {
             turn,
             meaning: &meaning,
             abandoned,
+            cut_in,
             file_checks,
         };
-        let closed = self.run(|txn, ids| close_turn(txn, &self.env, ids, &input))?;
+        let closed = self.run_as(Who::Turn(turn), |txn, ids| {
+            close_turn(txn, &self.env, ids, &input)
+        })?;
         let held = self.read(|txn| {
             let Some(row) = txn.turn(turn)? else {
                 return Ok(None);
@@ -817,7 +1202,9 @@ impl<'a> Engine<'a> {
         })?;
         let round = match held {
             Some(round) if closed.round_complete => {
-                Some(self.run(|txn, _| close_round(txn, &self.env, round, None))?)
+                Some(self.run_as(Who::Turn(turn), |txn, _| {
+                    close_round(txn, &self.env, round, None)
+                })?)
             }
             _ => None,
         };
@@ -835,7 +1222,7 @@ impl<'a> Engine<'a> {
         file_checks: BTreeMap<NodeId, FileCheck>,
     ) -> MemResult<Closed> {
         let turn = self.read(|txn| open_turn_row(txn, session))?;
-        self.close_turn_number(turn.number, false, file_checks)
+        self.close_turn_number(turn.number, false, false, file_checks)
     }
 
     /// The harness says the session's process has stopped: its open turn is
@@ -849,7 +1236,9 @@ impl<'a> Engine<'a> {
             return Ok(None);
         };
         match row.open_turn {
-            Some(open) => Ok(self.close_turn_number(open, false, BTreeMap::new())?.round),
+            Some(open) => Ok(self
+                .close_turn_number(open, false, false, BTreeMap::new())?
+                .round),
             None => Ok(None),
         }
     }
@@ -863,7 +1252,9 @@ impl<'a> Engine<'a> {
         if let Some(round) = still_open {
             let open = self.read(|txn| Ok(txn.round(round)?.is_some_and(|row| !row.closed)))?;
             if open {
-                round_closed = Some(self.run(|txn, _| close_round(txn, &self.env, round, None))?);
+                round_closed = Some(self.run_as(Who::Session(session), |txn, _| {
+                    close_round(txn, &self.env, round, None)
+                })?);
             }
         }
         self.run(|txn, _| {
@@ -879,6 +1270,13 @@ impl<'a> Engine<'a> {
     }
 }
 
+#[path = "insight_cmds.rs"]
+mod insight_cmds;
+pub use insight_cmds::Merged;
+
+#[path = "scope_cmds.rs"]
+mod scope_cmds;
+
 #[path = "commands.rs"]
 mod commands;
 
@@ -889,3 +1287,18 @@ mod worked_example;
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod engine_tests;
+
+#[cfg(test)]
+#[path = "scope_more_tests.rs"]
+mod scope_more_tests;
+#[cfg(test)]
+#[path = "scope_tests.rs"]
+mod scope_tests;
+
+#[cfg(test)]
+#[path = "insight_tests.rs"]
+mod insight_tests;
+
+#[cfg(test)]
+#[path = "lookback_tests.rs"]
+mod lookback_tests;

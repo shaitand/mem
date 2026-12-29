@@ -19,9 +19,10 @@
 
 use crate::Env;
 use mem_types::{
-    Calibration, ComponentId, Config, ElementForm, ElementId, ElementKind, ElementNode,
-    ElementState, ElementVersion, ErrorCode, MeaningVector, MemError, MemResult, MovingAverage,
-    NodeId, PRUNING_NODE, PairRow, RoundNo, StoreError, StoreResult, StoreWide, Txn, WeightEntry,
+    Calibration, ComponentId, Config, ContextEntry, ElementForm, ElementId, ElementKind,
+    ElementNode, ElementState, ElementVersion, ErrorCode, MeaningVector, MemError, MemResult,
+    MovingAverage, NodeId, NodeKind, PRUNING_NODE, PairRow, RoundNo, ScopeId, StoreError,
+    StoreResult, StoreWide, Txn, WeightEntry,
 };
 
 /// How many rows a paged read asks for at a time.
@@ -117,10 +118,17 @@ pub fn in_work(prune_weight: f64, config: &Config, h: f64) -> bool {
     prune_weight < work_line(config, h)
 }
 
+/// The seat of the view a transaction is read through: the root with no
+/// view (section 31.2). Every occasion, command and exposure record keeps
+/// the seat it was made in.
+pub fn seat(txn: &dyn Txn) -> ScopeId {
+    txn.view().map_or(ScopeId::ROOT, |view| view.seat)
+}
+
 /// Whether an element is recent in round `now`: `recent_from >= now -
 /// RECENT` (section 8).
-pub fn is_recent(recent_from: RoundNo, now: RoundNo, config: &Config) -> bool {
-    recent_from.get().saturating_add(config.recent) >= now.get()
+pub fn is_recent(node: &ElementNode, now: RoundNo, config: &Config) -> bool {
+    !node.unseen && node.recent_from.get().saturating_add(config.recent) >= now.get()
 }
 
 /// Whether an element is a trace: pruned by stage D and kept until it
@@ -160,6 +168,47 @@ pub fn new_element_node(
     }
 }
 
+/// How many merges an id is followed through.
+const MERGE_DEPTH: usize = 32;
+
+/// The node a node stands for now: an element merged into another is that
+/// one, through as many merges as lie between (section 32.4). Any other
+/// node is itself.
+pub fn kept_node(txn: &dyn Txn, node: NodeId) -> StoreResult<NodeId> {
+    let mut at = node;
+    for _ in 0..MERGE_DEPTH {
+        match txn
+            .unviewed()
+            .element_node(at)?
+            .and_then(|row| row.merged_into)
+        {
+            Some(kept) => at = kept,
+            None => break,
+        }
+    }
+    Ok(at)
+}
+
+/// A context as it stands after the merges made since it was stored: a
+/// weight to an element merged away is a weight to the one it was merged
+/// into (section 32.4). Two entries that have become the same node are one,
+/// with the larger presence.
+pub fn kept_context(txn: &dyn Txn, context: &[ContextEntry]) -> StoreResult<Vec<ContextEntry>> {
+    let mut kept: Vec<ContextEntry> = Vec::with_capacity(context.len());
+    for entry in context {
+        let node = if entry.kind == NodeKind::Element {
+            kept_node(txn, entry.node)?
+        } else {
+            entry.node
+        };
+        match kept.iter_mut().find(|held| held.node == node) {
+            Some(held) => held.presence = held.presence.max(entry.presence),
+            None => kept.push(ContextEntry { node, ..*entry }),
+        }
+    }
+    Ok(kept)
+}
+
 /// The element an id names: its node row and the node's current version.
 /// An id of a superseded version is taken as its node's current version
 /// (section 5.2, row 1; section 30.1). An id no element has is refused with
@@ -171,8 +220,33 @@ pub fn resolve_element(txn: &dyn Txn, id: ElementId) -> MemResult<(ElementNode, 
             format!("no element has the id e{}", id.get()),
         )
     };
-    let named = txn.element_version(id)?.ok_or_else(unknown)?;
-    let node = txn.element_node(named.node)?.ok_or_else(unknown)?;
+    let mut named = txn.element_version(id)?.ok_or_else(unknown)?;
+    // An id of an element merged into another is taken as that one
+    // (section 32.4).
+    for _ in 0..MERGE_DEPTH {
+        let Some(kept) = txn
+            .unviewed()
+            .element_node(named.node)?
+            .and_then(|row| row.merged_into)
+        else {
+            break;
+        };
+        let Some(row) = txn.unviewed().element_node(kept)? else {
+            break;
+        };
+        named = current_version(txn, &row)?;
+    }
+    let node = match txn.element_node(named.node)? {
+        Some(node) => node,
+        // Stored, and outside the view of the session (section 31.3).
+        None => match txn.unviewed().element_node(named.node)? {
+            Some(outside) if txn.view().is_some() => {
+                let scopes = crate::scopes::Scopes::read(txn)?;
+                return Err(crate::scopes::out_of_scope(&scopes, &outside));
+            }
+            _ => return Err(unknown()),
+        },
+    };
     let current = if node.current == named.id {
         named
     } else {
@@ -259,16 +333,40 @@ pub fn nearest_alike(
         }
     }
     near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    // The pair set is the store's, not a view's. With scopes, an element
+    // pairs with those whose scope sees its own or is seen by it; and, at
+    // `NEAR_ALIKE` or above, with those of a scope apart from its own that
+    // has a meeting scope with it (section 32.5).
+    let raw = txn.unviewed();
+    let scopes = crate::scopes::Scopes::read(txn)?;
+    let own = if scopes.none_stored() {
+        None
+    } else {
+        raw.element_node(node)?.map(|row| row.scope)
+    };
     let mut alike = Vec::new();
+    let (mut together, mut apart) = (0usize, 0usize);
     for (other, nearness) in near {
-        if alike.len() == keep {
+        if together == keep && (own.is_none() || apart == keep) {
             break;
         }
-        if txn
-            .element_node(other)?
-            .is_some_and(|row| row.state.is_live())
+        let Some(row) = raw.element_node(other)?.filter(|row| row.state.is_live()) else {
+            continue;
+        };
+        let related = own.is_none_or(|own| {
+            own == row.scope || scopes.is_under(own, row.scope) || scopes.is_under(row.scope, own)
+        });
+        if related {
+            if together < keep {
+                alike.push((other, nearness));
+                together += 1;
+            }
+        } else if apart < keep
+            && nearness >= env.config.near_alike
+            && own.is_some_and(|own| scopes.meeting(own, row.scope).is_some())
         {
             alike.push((other, nearness));
+            apart += 1;
         }
     }
     Ok(alike)

@@ -15,6 +15,9 @@
 //! taken at the first read.
 
 use mem_types::{
+    Account, LayerEntry, RecordRow, ScopeId, ScopeMode, ScopeRow, StackEntry, ViewFields, ViewWide,
+};
+use mem_types::{
     ActionArg, ActionRecord, AttentionReport, Calibration, ChunkId, ChunkRow, CommandId,
     CommandRecord, ComponentId, ContentHash, DocId, DocumentRow, ElementId, ElementKind,
     ElementNode, ElementVectorRow, ElementVersion, ExposureDetail, ExposureId, ExposureRecord,
@@ -41,8 +44,11 @@ fn run_until_committed(
 ) -> u32 {
     let mut again = 0;
     loop {
-        let mut txn = store.begin().expect("begin");
-        let done = operation(txn.as_mut()).and_then(|()| txn.commit());
+        // A writer whose wait for its turn ran out has lost a conflict
+        // like any other: nothing of its was acknowledged.
+        let done = store
+            .begin()
+            .and_then(|mut txn| operation(txn.as_mut()).and_then(|()| txn.commit()));
         match done {
             Ok(()) => return again,
             Err(StoreError::Conflict) => {
@@ -255,6 +261,51 @@ fn sample_rows() -> Vec<Row> {
         Row::Request(RequestRecord {
             id: RequestId::from("r-1"),
             reply: r#"{"id":"r-1","ok":true,"result":null}"#.into(),
+        }),
+        Row::Scope(scope_row(7, "role/bookkeeper")),
+        Row::Layer(LayerEntry {
+            scope: ScopeId(7),
+            owner: NodeId(3),
+            target: PRUNING_NODE,
+            weight: 0.1 + 0.2,
+        }),
+        Row::Record(RecordRow {
+            scope: ScopeId(7),
+            node: NodeId(3),
+            view: ViewFields {
+                unanswered: 2,
+                unanswered_c: 0.7,
+                recent_from: Some(RoundNo(4)),
+                last_note: Some("kept".into()),
+                ..ViewFields::default()
+            },
+            accounts: [(
+                ScopeId(7),
+                Account {
+                    put: 0.3,
+                    settle_base: 0.1,
+                    averages: [(
+                        PRUNING_NODE,
+                        MovingAverage {
+                            avg: 0.05,
+                            n: 2,
+                            passed: true,
+                        },
+                    )]
+                    .into(),
+                },
+            )]
+            .into(),
+        }),
+        Row::ViewWide(ViewWide {
+            seat: ScopeId(7),
+            s_mean: 0.125,
+            s_count: 3,
+            drawn: [(ScopeId(7), 1.5), (ScopeId::ROOT, 0.25)].into(),
+            rated_better: 1,
+            t_mean: 410.0,
+            t_count: 6,
+            ..ViewWide::default()
         }),
     ]
 }
@@ -1626,6 +1677,246 @@ pub fn r22_1_3_two_transactions_cannot_both_make_the_same_trigger(store: &dyn St
     assert_eq!(after.count(Table::Trigger).unwrap(), 1);
 }
 
+fn scope_row(id: u64, name: &str) -> ScopeRow {
+    ScopeRow {
+        id: ScopeId(id),
+        name: name.into(),
+        about: "keeps the books".into(),
+        about_vector: Some(vector("table", &[0.6, 0.8])),
+        parents: vec![ScopeId(2)],
+        members: Vec::new(),
+        mode: ScopeMode::Weights,
+        created: RoundNo(3),
+        joined: vec![mem_types::JoinNote {
+            from: "an older store".into(),
+            elements: 4,
+            triggers: 2,
+            situations: 1,
+            weights: 9,
+            vectors: true,
+        }],
+    }
+}
+
+/// Section 31.1: a scope is found by its id and by its name, and no two
+/// scopes have one name.
+pub fn r31_1_a_scope_is_found_by_id_and_by_name_and_its_name_is_its_own(store: &dyn Store) {
+    let mut txn = begin(store);
+    assert!(txn.scopes().unwrap().is_empty());
+    assert_eq!(
+        txn.scope(ScopeId::ROOT).unwrap(),
+        None,
+        "the root is not stored"
+    );
+    let books = scope_row(7, "role/bookkeeper");
+    let desk = ScopeRow {
+        about_vector: None,
+        parents: Vec::new(),
+        ..scope_row(4, "role/desktop")
+    };
+    txn.put_scope(&books).unwrap();
+    txn.put_scope(&desk).unwrap();
+    assert_eq!(
+        txn.put_scope(&scope_row(9, "role/desktop")).unwrap_err(),
+        StoreError::Constraint("the scope name \"role/desktop\" is taken".into())
+    );
+    txn.commit().unwrap();
+
+    let mut txn = begin(store);
+    assert_eq!(txn.scopes().unwrap(), [desk.clone(), books.clone()]);
+    assert_eq!(txn.scope(ScopeId(7)).unwrap(), Some(books.clone()));
+    assert_eq!(txn.scope_by_name("role/desktop").unwrap(), Some(desk));
+    assert_eq!(txn.scope_by_name("role/none").unwrap(), None);
+    // A scope written again under another name leaves the old name free.
+    let renamed = ScopeRow {
+        name: "role/books".into(),
+        ..books
+    };
+    txn.put_scope(&renamed).unwrap();
+    assert_eq!(txn.scope_by_name("role/bookkeeper").unwrap(), None);
+    assert_eq!(txn.scope_by_name("role/books").unwrap(), Some(renamed));
+    assert_eq!(txn.count(Table::Scope).unwrap(), 2);
+}
+
+/// Section 31.4: the entries a scope holds for an element are kept bit for
+/// bit, apart from those of every other scope and from the root's, and are
+/// found by the node they point at without reading every row.
+pub fn r31_4_each_scope_keeps_its_own_entries_and_they_are_found_by_target(store: &dyn Store) {
+    let entry = |scope: u64, owner: u64, target: u64, weight: f64| LayerEntry {
+        scope: ScopeId(scope),
+        owner: NodeId(owner),
+        target: NodeId(target),
+        weight,
+    };
+    let mut txn = begin(store);
+    txn.put_weight(&weight(3, 0, 0.5)).unwrap();
+    let put = [
+        entry(7, 3, 9, -0.25),
+        entry(7, 3, 0, 0.1 + 0.2),
+        entry(4, 3, 9, 1.0e-300),
+        entry(7, 5, 9, 2.0),
+        entry(4, 6, 8, 0.75),
+    ];
+    for row in &put {
+        txn.put_layer(row).unwrap();
+    }
+    txn.commit().unwrap();
+
+    let mut txn = begin(store);
+    assert_eq!(
+        txn.layer(ScopeId(7), NodeId(3), NodeId(0))
+            .unwrap()
+            .map(f64::to_bits),
+        Some((0.1_f64 + 0.2).to_bits())
+    );
+    assert_eq!(txn.layer(ScopeId(4), NodeId(3), NodeId(0)).unwrap(), None);
+    assert_eq!(
+        txn.layer(ScopeId(7), NodeId(3), NodeId(u64::MAX)).unwrap(),
+        None
+    );
+    assert_eq!(
+        txn.layer_row(ScopeId(7), NodeId(3)).unwrap(),
+        [entry(7, 3, 0, 0.1 + 0.2), entry(7, 3, 9, -0.25)]
+    );
+    assert_eq!(
+        txn.layers_of(NodeId(3)).unwrap(),
+        [
+            entry(4, 3, 9, 1.0e-300),
+            entry(7, 3, 0, 0.1 + 0.2),
+            entry(7, 3, 9, -0.25)
+        ]
+    );
+    assert_eq!(
+        txn.layers_to(NodeId(9)).unwrap(),
+        [
+            entry(4, 3, 9, 1.0e-300),
+            entry(7, 3, 9, -0.25),
+            entry(7, 5, 9, 2.0)
+        ]
+    );
+    assert!(txn.layers_to(NodeId(77)).unwrap().is_empty());
+    // The root's own entry is another row, untouched.
+    assert_eq!(
+        txn.weight(NodeId(3), NodeId(0)).unwrap(),
+        Some(weight(3, 0, 0.5))
+    );
+    assert_eq!(txn.weights_to(NodeId(9)).unwrap(), []);
+
+    // The same key replaces; deleting an element's entries leaves the rest.
+    txn.put_layer(&entry(7, 3, 9, 0.5)).unwrap();
+    assert_eq!(
+        txn.layer(ScopeId(7), NodeId(3), NodeId(9)).unwrap(),
+        Some(0.5)
+    );
+    assert_eq!(txn.count(Table::Layer).unwrap(), 5);
+    txn.delete_layers_of(NodeId(3)).unwrap();
+    assert!(txn.layers_of(NodeId(3)).unwrap().is_empty());
+    assert_eq!(txn.layers_to(NodeId(9)).unwrap(), [entry(7, 5, 9, 2.0)]);
+    assert_eq!(txn.count(Table::Layer).unwrap(), 2);
+    assert_eq!(
+        txn.weight(NodeId(3), NodeId(0)).unwrap(),
+        Some(weight(3, 0, 0.5))
+    );
+    txn.delete_layers_of(NodeId(u64::MAX)).unwrap();
+}
+
+/// Section 31.4: a scope keeps one record for an element, and a seat one
+/// row of its own values.
+pub fn r31_4_a_record_is_kept_per_scope_and_element_and_a_seat_has_its_own_values(
+    store: &dyn Store,
+) {
+    let record = |scope: u64, node: u64, unanswered: u64| RecordRow {
+        scope: ScopeId(scope),
+        node: NodeId(node),
+        view: ViewFields {
+            unanswered,
+            ..ViewFields::default()
+        },
+        accounts: [(
+            ScopeId::ROOT,
+            Account {
+                put: -0.125,
+                settle_base: 0.5,
+                averages: [(NodeId(node), MovingAverage::default())].into(),
+            },
+        )]
+        .into(),
+    };
+    let mut txn = begin(store);
+    for row in [record(7, 3, 1), record(4, 3, 2), record(7, 5, 3)] {
+        txn.put_record(&row).unwrap();
+    }
+    let wide = |seat: u64, s_count: u64| ViewWide {
+        seat: ScopeId(seat),
+        s_mean: 0.5,
+        s_count,
+        ..ViewWide::default()
+    };
+    txn.put_view_wide(&wide(7, 1)).unwrap();
+    txn.put_view_wide(&wide(4, 2)).unwrap();
+    txn.commit().unwrap();
+
+    let mut txn = begin(store);
+    assert_eq!(
+        txn.record(ScopeId(7), NodeId(3)).unwrap(),
+        Some(record(7, 3, 1))
+    );
+    assert_eq!(txn.record(ScopeId(9), NodeId(3)).unwrap(), None);
+    assert_eq!(
+        txn.records_of(NodeId(3)).unwrap(),
+        [record(4, 3, 2), record(7, 3, 1)]
+    );
+    txn.put_record(&record(7, 3, 8)).unwrap();
+    assert_eq!(
+        txn.record(ScopeId(7), NodeId(3)).unwrap(),
+        Some(record(7, 3, 8))
+    );
+    assert_eq!(txn.count(Table::Record).unwrap(), 3);
+    txn.delete_records_of(NodeId(3)).unwrap();
+    assert!(txn.records_of(NodeId(3)).unwrap().is_empty());
+    assert_eq!(txn.records_of(NodeId(5)).unwrap(), [record(7, 5, 3)]);
+
+    assert_eq!(txn.view_wide(ScopeId(4)).unwrap(), Some(wide(4, 2)));
+    assert_eq!(txn.view_wide(ScopeId::ROOT).unwrap(), None);
+    assert_eq!(txn.view_wides().unwrap(), [wide(4, 2), wide(7, 1)]);
+    txn.put_view_wide(&wide(4, 9)).unwrap();
+    assert_eq!(txn.view_wides().unwrap(), [wide(4, 9), wide(7, 1)]);
+    // A backend stores what the root holds and knows no view.
+    assert!(txn.view().is_none());
+    assert!(txn.unviewed().view().is_none());
+    assert_eq!(txn.unviewed_mut().count(Table::ViewWide).unwrap(), 2);
+}
+
+/// Section 31.2: a session keeps its seat and its stack.
+pub fn r31_2_a_session_keeps_its_seat_and_its_stack(store: &dyn Store) {
+    let seated = SessionRow {
+        id: SessionId::from("seated"),
+        seat: ScopeId(7),
+        stack: vec![
+            StackEntry {
+                scope: ScopeId(7),
+                mode: None,
+            },
+            StackEntry {
+                scope: ScopeId(4),
+                mode: Some(ScopeMode::Read),
+            },
+        ],
+        ..SessionRow::default()
+    };
+    let plain = SessionRow {
+        id: SessionId::from("plain"),
+        ..SessionRow::default()
+    };
+    let mut txn = begin(store);
+    txn.put_session(&seated).unwrap();
+    txn.put_session(&plain).unwrap();
+    txn.commit().unwrap();
+    let txn = begin(store);
+    assert_eq!(txn.session(&seated.id).unwrap(), Some(seated));
+    assert_eq!(txn.session(&plain.id).unwrap(), Some(plain));
+}
+
 /// Runs every check of [`conformance`](crate::conformance) that holds for
 /// any backend, one test each. `$make` is an expression that gives a new,
 /// empty store implementing `mem_types::Store`.
@@ -1653,6 +1944,10 @@ macro_rules! conformance_tests {
             r5_8_rests_are_per_element_and_session_and_the_open_pass_is_found,
             r21_records_are_found_by_turn_pass_and_element,
             meta_and_the_one_row_tables_are_replaced_in_place,
+            r31_1_a_scope_is_found_by_id_and_by_name_and_its_name_is_its_own,
+            r31_4_each_scope_keeps_its_own_entries_and_they_are_found_by_target,
+            r31_4_a_record_is_kept_per_scope_and_element_and_a_seat_has_its_own_values,
+            r31_2_a_session_keeps_its_seat_and_its_stack,
             r22_1_7_many_writers_lose_no_acknowledged_write,
         );
     };

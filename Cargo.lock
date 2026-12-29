@@ -785,7 +785,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "mem"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "interprocess",
  "mem-attention",
@@ -795,7 +795,6 @@ dependencies = [
  "mem-sys",
  "mem-types",
  "regex",
- "serde",
  "serde_json",
  "sha2",
  "widestring",
@@ -803,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "mem-attention"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "mem-types",
  "proptest",
@@ -813,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "mem-core"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "mem-store-mem",
  "mem-types",
@@ -825,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "mem-meaning"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "mem-types",
  "model2vec-rs",
@@ -839,14 +838,14 @@ dependencies = [
 
 [[package]]
 name = "mem-store-mem"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "mem-types",
 ]
 
 [[package]]
 name = "mem-store-sql"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "mem-store-mem",
  "mem-types",
@@ -857,11 +856,11 @@ dependencies = [
 
 [[package]]
 name = "mem-sys"
-version = "0.1.0"
+version = "0.2.6"
 
 [[package]]
 name = "mem-types"
-version = "0.1.0"
+version = "0.2.6"
 dependencies = [
  "serde",
  "serde_json",

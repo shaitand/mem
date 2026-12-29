@@ -23,7 +23,6 @@ mem-meaning = { path = "../mem-meaning" }
 mem-attention = { path = "../mem-attention" }
 mem-store-sql = { path = "../mem-store-sql" }
 mem-sys = { path = "../mem-sys" }
-serde = { workspace = true }
 serde_json = { workspace = true }
 # The local pipe: a named pipe on Windows, a socket file elsewhere.
 interprocess = "2"

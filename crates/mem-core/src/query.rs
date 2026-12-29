@@ -21,6 +21,7 @@ use crate::frames::{FrameKind, LineForm, LineOf, element_line, escape, frame, on
 use crate::records::{Origin, open_fetched, open_turn_of, write_exposure};
 use crate::reference::{elements_about_document, source_changed};
 use crate::rows::{self, PAGE, attended_or_created, in_work, resolve_element};
+use crate::scopes;
 use crate::transaction::IdPool;
 use crate::triggers::fired_by_input;
 use crate::vector_text::{embed_one, query_vector_text};
@@ -179,6 +180,9 @@ pub struct QueryResult {
     pub near_q: f64,
     /// What it is marked as.
     pub marks: Vec<Mark>,
+    /// What a view adds to the marks (section 31.3): the scope of an
+    /// element outside it, and the element that shadows one.
+    pub also: Vec<String>,
     /// What it is.
     pub found: Found,
     /// For a pick of the covering query, the words it covered.
@@ -214,6 +218,7 @@ struct Candidate {
     /// Its meaning vector, for the covering query.
     vector: Option<MeaningVector>,
     marks: Vec<Mark>,
+    also: Vec<String>,
 }
 
 impl Candidate {
@@ -486,6 +491,7 @@ fn compute(
             marks.push(Mark::SourceChanged);
         }
         results.push(Candidate {
+            also: scopes::marks_of(txn, &node)?,
             ring,
             rel: call.map_or(0.0, |call| call.rel),
             near_vector: element_near.get(id).copied().unwrap_or(0.0),
@@ -534,6 +540,7 @@ fn compute(
             marks.push(Mark::Changed);
         }
         results.push(Candidate {
+            also: Vec::new(),
             ring: 1,
             rel: 0.0,
             near_vector: chunk_near.get(&id).copied().unwrap_or(0.0),
@@ -585,6 +592,7 @@ fn compute(
                 marks.push(Mark::SourceChanged);
             }
             results.push(Candidate {
+                also: Vec::new(),
                 ring: 2,
                 rel: call.ring2_rel,
                 near_vector: element_near.get(&call.node.node).copied().unwrap_or(0.0),
@@ -661,7 +669,7 @@ fn beneath(
                 identity.heading_path == chunk.heading_path
                     && identity.number == chunk.number_under_heading
             }
-            Source::Document { .. } | Source::Element { .. } => false,
+            Source::Document { .. } | Source::Element { .. } | Source::Turn { .. } => false,
         });
         let lost = source_changed(&version);
         if names_chunk || (lost && first_of_document) {
@@ -684,12 +692,22 @@ fn marks_text(marks: &[Mark]) -> String {
         .join(", ")
 }
 
+/// The marks of a result with what its view adds to them.
+fn all_marks(marks: &[Mark], also: &[String]) -> String {
+    marks
+        .iter()
+        .map(|mark| mark.as_str())
+        .chain(also.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One result line.
 fn result_line(env: &Env<'_>, result: &QueryResult) -> String {
     let mut head = format!("[ring {}", result.ring);
-    if !result.marks.is_empty() {
+    if !result.marks.is_empty() || !result.also.is_empty() {
         head.push_str("; ");
-        head.push_str(&marks_text(&result.marks));
+        head.push_str(&all_marks(&result.marks, &result.also));
     }
     head.push(']');
     let body = match &result.found {
@@ -739,6 +757,7 @@ fn to_result(candidate: &Candidate, distinct: usize) -> QueryResult {
         rel: candidate.rel,
         near_q: candidate.near_q(distinct),
         marks: candidate.marks.clone(),
+        also: candidate.also.clone(),
         found: candidate.found.clone(),
         covered: Vec::new(),
         beneath: Vec::new(),
@@ -1015,6 +1034,11 @@ pub fn list(
         let Some(last) = nodes.last() else { break };
         after = Some(last.node);
         for node in &nodes {
+            // An element folded into another is that other now (section
+            // 32.5): the list holds it once.
+            if node.merged_into.is_some() {
+                continue;
+            }
             if skip > 0 {
                 skip -= 1;
                 continue;
@@ -1035,7 +1059,9 @@ pub fn list(
                 },
                 LineForm::GistThenWhy,
             );
-            lines.push(format!("[{}] {line}", node.state.as_str()));
+            let mut marks = vec![node.state.as_str().to_owned()];
+            marks.extend(scopes::marks_of(txn, node)?);
+            lines.push(format!("[{}] {line}", marks.join("; ")));
             listed.push(IdRef::Element(version.id));
         }
     }
@@ -1161,11 +1187,13 @@ pub fn look_element(
     let to = strongest(to, most);
     let from = strongest(from, most);
 
+    let mut marks = vec![node.state.as_str().to_owned()];
+    marks.extend(scopes::marks_of(txn, &node)?);
     let mut lines = vec![format!(
         "{} {} [{}]",
         IdRef::Element(version.id),
         version.kind.as_str(),
-        node.state.as_str()
+        marks.join("; ")
     )];
     lines.push(format!("gist: {}", one_line(&version.gist)));
     for (name, field) in [
@@ -1197,6 +1225,7 @@ pub fn look_element(
                 identity.number
             )),
             Source::Document { path } => one_line(&format!("  {path} [source changed]")),
+            Source::Turn { turn } => format!("  {}", IdRef::Turn(*turn)),
         });
     }
     if !to.is_empty() {
@@ -1212,10 +1241,13 @@ pub fn look_element(
         }
     }
 
+    // An element outside the view, shown because the look asked for all,
+    // is read and nothing more (section 31.3).
+    let outside = scopes::outside(txn, &node);
     let turn = open_turn_of(txn, origin)?;
     let occasion = match &turn {
-        Some(turn) => open_fetched(txn, ids, &wide, &node, turn, origin.step, true)?,
-        None => None,
+        Some(turn) if !outside => open_fetched(txn, ids, &wide, &node, turn, origin.step, true)?,
+        _ => None,
     };
     write_exposure(
         txn,
@@ -1228,7 +1260,7 @@ pub fn look_element(
         },
     )?;
     Ok(LookOutcome {
-        names: Some(node.node),
+        names: (!outside).then_some(node.node),
         occasion,
         to,
         from,

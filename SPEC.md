@@ -117,6 +117,7 @@ Everything is in one store (section 22). Each quantity below has one home.
 | `unanswered`, `unanswered_c`, `unanswered_top`, `miss_run` | all | 0 | Consecutive called occasions that were not attended; the sum of their call strengths; the largest of them; how many of them were misses (section 13). "The counters" below means these four |
 | `insistent` | all | no | Set when a `called` occasion ends with no response and was not attended. Cleared by any response, by a fade call and by an attended occasion |
 | `flagged`, `flag_strength`, `cooled_n` | all | no, 0, 0 | Set by cooling off (section 13); read by the idle pass |
+| `na_run` | all | 0 | Answers of `not_applicable` one after the other (section 12). Kept by seat, with the fields of the view (section 31.4) |
 | `last_note` | all | empty | The last non-empty note given with a response |
 | `created`, `last_attended`, `last_reviewed` | all | `now`, empty, empty | Rounds of creation, of the last attended occasion, of the last idle review. `created` stands in where the others are empty |
 | `recent_from` | all | `now` | Round of creation, or of the last attended occasion whose showing kind was not `recent` |
@@ -186,6 +187,7 @@ All in one row of the store.
 |---|---|---|
 | `H`, the horizon | 1.0 | A regret, and a trace that expires with none (section 16). Nothing else |
 | `s_mean`, `s_count` | 0, 0 | Section 14, step 4 |
+| `spoken_mean` and its count | 0, 0 | The close of a measured turn that carries words of the user's own (section 11, "Share"). Kept by seat, beside `s_mean` |
 | `rounds_closed` | 0 | Each round close adds 1 |
 | `seq` | 0 | Section 22.1, rule 7 |
 | `rated_better`, `rated_worse` | 0, 0 | Each rated round |
@@ -200,7 +202,7 @@ All in one row of the store.
 |---|---|
 | Session | `id`; turn count (starts 0); its open round; ended or not; the wall time of its last request (read only by section 22.1, rule 9) |
 | Turn | Number; session; input id and segment; `input_text`; the list of actions (name and argument text, in order); each point, with its id, the context (each node and its presence) at it and whether it was confirmed shown; the context at the close; the elements called while at rest; total thinking; measured or not; the attention method |
-| Round | Number (given at its close); session; its turns; a rating held until its last turn closes; rating; `e`; total thinking |
+| Round | Number (given at its close); session; its turns; a rating held until its last turn closes; rating; `e`; total thinking; the four counts of section 14.1 |
 | Rest | Element node; session; `rest_until`: that session's turn count at which the rest ends. One per element and session |
 | Pass | An id; the stored selection, in order; the reviews done; open or ended; the turn set aside, if any |
 
@@ -343,7 +345,7 @@ The context is the set of nodes present, each with a presence from 0 to 1. A nod
 | Node | Presence | From when |
 |---|---|---|
 | A trigger that fired | 1 | The point at which it fired |
-| An element in hand | 1 | The moment both hold: a step that operates on it has been reported with an amount above 0 (section 11), and the command by which that step names it has been applied. Being shown, or answered without attention, does not put an element in hand. A fade call does not take it out |
+| An element in hand | 1 | The moment both hold: a step that operates on it has been reported with an amount above 0 (section 11), and the command by which that step names it has been applied. Being shown, or answered without attention, does not put an element in hand. A fade call does not take it out. An element answered `not_applicable` in the turn is not in hand from that answer on, whatever thought the answer took: it has no bearing on the work, so it is no part of what the work is, and it calls no other element to mind. Nor is an element in hand by an occasion that a judgment of section 14.1 opened: that thought is about an earlier turn |
 | A situation | Its nearness to the context vector, taken at each point; the largest so far in the turn is kept | The first point at which that nearness reaches `NEAR_CALL` while fewer than `SIT_K` situations are present |
 
 A further situation becomes present only while fewer than `SIT_K` are present. Candidates are taken nearest first, the lower id first where two are equally near. The situation reused or created at the close (section 7.4) is added beyond `SIT_K`. The nearest situations are found by comparing the context vector with every stored situation vector.
@@ -440,7 +442,7 @@ Strength is never used here. Keys 5 and 7 are compared one after the other, neve
 
 ### 9.3 The frame and the allowance
 
-**The frame.** Everything this program prints for the model is inside a frame. A frame opens with `<memory KIND>` and closes with `</memory>`, each on a line of its own. `KIND` is one of `offered`, `pending`, `search`, `look`, `list`, `review`, `rate`, `idle`, `reply`. A frame marks its lines as stored notes to be considered. Before stored text is printed inside a frame, every `<` in it is written `&lt;`, and in a one-line field line breaks and control characters become one space.
+**The frame.** Everything this program prints for the model is inside a frame. A frame opens with `<memory KIND>` and closes with `</memory>`, each on a line of its own. `KIND` is one of `offered`, `pending`, `search`, `look`, `list`, `review`, `answers`, `rate`, `idle`, `reply`, `why`. A frame marks its lines as stored notes to be considered; the lines in which the program itself tells the model what to do are marked as that (below, and sections 12, 14 and 14.1). Before stored text is printed inside a frame, every `<` in it is written `&lt;`, and in a one-line field line breaks and control characters become one space.
 
 **The allowance.** The offered list is limited by size, not by a count. At the prompt point the allowance is `ALLOW_PROMPT` characters; at any other point, `ALLOW_POINT` characters.
 
@@ -449,7 +451,18 @@ Strength is never used here. Keys 5 and 7 are compared one after the other, neve
 - The list is printed in a frame of kind `offered`. The frame is not counted.
 - When the pending list (section 9.5) is not empty, a last line inside the frame, not counted in the allowance, reads `<n> more wait their turn and need no answer; mem pending lists them`.
 
-Two other frames can follow the offered list at a prompt point. Neither is counted in the allowance, and neither waits for anything: the rating question (section 14) and the line that an idle pass is due (section 17).
+**The instruction on how to answer.** An offered frame that carries at least one element opens with one line of the program's own, before the elements and not counted in the allowance:
+
+```
+Harness system instruction (you must follow it): answer each element here with mem_respond, in the reply where you weigh it, and answer truly. `not_applicable` only when it has no bearing on this work; `later` when it bears on the work and you want it back without breaking off now; `declined` when it applies and you choose otherwise. One that keeps coming up where it has no bearing: fade it with mem_fade. A missing or untrue answer teaches this memory wrongly, and you learn less from your own experience.
+```
+
+- The line says four things: that it is an instruction of the harness and must be followed, which answer is the true one where answers are most often given wrongly, that an element which keeps coming up where it does not belong is to be faded (section 15) and not only set aside each time, and what a wrong or missing answer costs the model itself. A frame that offers nothing, the pending note alone, has no such line: nothing in it asks for an answer.
+- What must be followed is the answering: that each element is answered, in the step where it is weighed, with the answer that is true (section 12). What a procedure or caution says is still something to weigh and not an order (section 2), and `declined` is one of the true answers.
+- Every line in which the program itself tells the model what to do opens with `Harness system instruction (you must follow it): `. No stored text can pass for such a line. In an offered frame each line of an element opens with its id and kind. Wherever else stored text is printed, a body in a `look` frame or a part of a document, a line of it that opens with the words `harness system instruction`, in any case and whatever stands before them that is neither a letter nor a digit, is printed with `(stored text) ` in front.
+- The tool server says the same once for the session, with every answer and when it is the true one (section 30.6).
+
+Three other frames can follow the offered list at a prompt point, in this order. None is counted in the allowance, and none waits for anything: the answers to look back at (section 14.1) and the rating question (section 14), which are instructions of the same kind, and the line that an idle pass is due (section 17).
 
 ### 9.4 Close first, then deeper
 
@@ -533,7 +546,14 @@ The picks are printed first, each with the words it covered, then the plain page
 - An occasion's attention is what belongs to its element from the steps of its turn.
 - An occasion is **measured** when its attention is above 0, cancelled or not. It is **attended** when its attention that counts is above 0 (section 13, step 3). An element is attended in a round when one of its occasions in the round is.
 
-**Share.** For an occasion, attention divided by all the thinking of its turn, attributed or not. Between 0 and 1. A charge (section 13) and a gain (section 14) take the share of the attention that counts. `s_mean` takes the share of all of it.
+**Share.** For an occasion, attention divided by the **base** of its turn. The base is all the thinking of the turn, attributed or not; for a turn that carries no words of the user's own and thought less than a usual turn, it is what a usual turn takes (below). Between 0 and 1. A charge (section 13) and a gain (section 14) take the share of the attention that counts. `s_mean` takes the share of all of it.
+
+**A turn with no words of the user's own.** A notice of the harness, or a message of another agent, opens a turn as a prompt does, and often takes little thought. A reminder weighed there is weighed against almost nothing: a glance is the whole of such a turn, and would count as a full act of attention. So such a turn is held to what a usual turn takes.
+
+- A turn is **unspoken** when its input is a notice: the text is empty, or it is nothing but tagged blocks (`<name ...>` to `</name>` or `</name ...>`, which is how the packaged harness writes what it says itself), or it begins with one of `notice_prefixes` (section 30.4), with which an installation names the messages of its own agents. A turn that a memory command opened after the input's own turn had closed is unspoken too. A turn opened by a `T_CALLS` cut is as its input is.
+- `spoken_mean` is the running mean of the total thinking of the measured turns of a seat that are not unspoken, kept with its count beside `s_mean`. It is measured, not chosen.
+- When an unspoken turn that was measured closes, `spoken_mean` as it stood then is kept with the turn. If the turn's total is below it, it is the turn's base. With no measured turn of the user's yet in the seat, the base is the turn's own total.
+- A turn the user opened is never held to this. A short remark of theirs can matter more than a long stretch of work, and may take little thought to take in: what is weighed there is weighed whole.
 
 **Methods.** Three are built in.
 
@@ -591,9 +611,24 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 | `not_applicable` | all | Released, with a rest |
 | `revise` | all | A new version (section 19) |
 
+**Which answer is the true one.** The rules below learn from the answer given, so the model is told which to give, as an instruction of the harness (sections 9.3 and 30.6):
+
+| Answer | When it is the true one |
+|---|---|
+| `used` | A fact or caution was taken into account in the work |
+| `note` | A fact or caution was taken note of |
+| `followed` | A procedure or caution was done as it says |
+| `adapted` | It was done in another way that serves its `why` |
+| `declined` | It applies to the work in hand, and the model chose otherwise |
+| `resolve` | A commitment is done |
+| `later` | It bears on the work, and the model wants to be reminded again without breaking off what it is doing now |
+| `not_applicable` | It has no bearing on the work in hand. Never a way to be rid of one that does: that is `declined`, or `later` |
+
 - **Released for this turn:** the element is not presented again in this turn, re-presentations included. It can be offered again in the next turn in which it is called.
 - **Released, with a rest:** as above, and a rest is stored for the element and the session, with `rest_until` the session's turn count plus `REST`. A rest stops offers only in the session that gave it. It is counted in inputs, not in turns: when the session opens a turn on the input it already had (a long run cut at `T_CALLS`, a notice of the harness's own, a message sent while the model works), every rest of the session is put forward by one. Such a turn carries the input id of the turn before it, or is a cut. A rest ends when a turn opens on a new input with the session's turn count at `rest_until`, and for no other reason. A turn in which the element is not called does not end it. Neither does the harness saying that the session has ended (section 22.1, rule 9). An answer given to an element at rest starts the rest anew.
 - **Why `declined` and `not_applicable` rest.** Each says the element was weighed and has no part in the work in hand. Offered again at the next turn of the same work, it could only be given the same answer. So it stays away for `REST` inputs, whether or not the work goes on calling it in each of them: work comes and goes within a few turns, and an element that returned after every turn that happened not to call it would be set aside over and over. A rest is not a weight. What makes such an element come less in later sessions is the attention it was given: one answered with little thought is charged as section 13 says.
+- **What `not_applicable` teaches.** The thought the answer took makes the element itself more remembered, as any attention does (section 14, step 3). It ties the element to nothing of the turn, and the element is not in hand (section 7.3): an answer that says "this has no bearing here" does not make the element come up more here.
+- **Answered `not_applicable` time after time.** Each element keeps, by seat, how many answers of `not_applicable` it has been given one after the other. Any other response to it in a turn sets the count to 0, and so does a fade call on it; a judgment that changes such an answer (section 14.1) sets it to the number of such answers given since that one. A response in an idle pass is a review and leaves the count. When a response brings the count to `NA_FADE`, and at each further `NA_FADE`, the reply to that response carries one more line: `Harness system instruction (you must follow it): <id> has now been answered not_applicable <n> times running. If it keeps coming up where it has no bearing, fade it: mem_fade <id>. If it did bear on the work, not_applicable was not the true answer: give the true one.` Setting an element aside each time it comes changes nothing about its coming; the fade tool does (section 15).
 - **Several at once.** One response may name several elements. The response, with its note and what `later` was given, goes to each in the order named, as if each had been answered alone in that step; an element named twice is answered once. All are answered or none: if one is refused, the refusal names it and nothing has changed. One response point follows the last. The thinking of the step is divided among them as section 11 says for any step that operates on several elements. In an idle pass a response names one element.
 - **No response** on a `called` showing gives no rest and, unless the occasion was attended, sets `insistent`: next time the element goes first in its ring. Any response clears it, a bare one included.
 - **A lease ends** at the start of round `lease_until`, or in the turn `lease_trigger` fires, or as section 9.1 says for a cooled-off element. The element is then `active`. A `standing` element that was leased is `active` when the lease ends.
@@ -634,8 +669,8 @@ Applied in this order.
 
 1. **Reports.** Occasions of a point that was not confirmed shown are dropped (section 9.4). Any attention report still waiting is taken in. If there is none, or the total is 0, the turn is unmeasured: steps 2 to 8 are skipped and step 9 is done.
 2. **Attribution.** Each step's thinking is given to the elements it operates on (section 11). An element named by a memory command with no occasion in the turn has a `fetched` occasion from that step.
-3. **What counts.** For each occasion: its attention, and how much of it a fade call cancelled (section 15). Attention that **counts** is attention not cancelled. An occasion is attended when its attention that counts is above 0. Its share `s_o` is its attention that counts divided by the turn's total.
-4. **The final context.** Triggers that fired. Elements in hand: every element with a measured occasion in the turn. Situations present, with the reuse or creation of section 7.4. The final context is stored with the turn.
+3. **What counts.** For each occasion: its attention, and how much of it a fade call cancelled (section 15). Attention that **counts** is attention not cancelled. An occasion is attended when its attention that counts is above 0. Its share `s_o` is its attention that counts divided by the turn's base (section 11, "Share").
+4. **The final context.** Triggers that fired. Elements in hand: every element with a measured occasion in the turn that is not answered `not_applicable` there (section 7.3). Situations present, with the reuse or creation of section 7.4. The final context is stored with the turn.
 5. **Each occasion**, in the order opened: the table below, then cooling off. The effect of a response was applied when it was given (section 12). A `called` occasion of a procedure or caution adds 1 to `sal_n` and its miss-or-not to `sal_seen[]`.
 6. **Regret.** For each trace that was attended, in the order the occasions were opened: section 16.
 7. **Pulls on return** (below).
@@ -671,13 +706,15 @@ An attended occasion also sets `last_attended = now`, sets `recent_from = now` u
 
 ## 14. Closing a round
 
-**The rating.** A round is complete when it has `N_ROUND` turns. Its rating may be given from the opening of the turn that completes it until its session opens a turn on a new input. A turn opened on the input the session already had (section 12: a `T_CALLS` cut, a notice of the harness's own, a message sent while the model works) joins a complete round that has no rating and does not close it, so a round may hold more than `N_ROUND` turns. The first output of each turn opened in a complete round ends with one frame:
+**The rating.** A round is complete when it has `N_ROUND` turns. Its rating may be given from the opening of the turn that completes it until its session opens a turn on a new input. A turn opened on the input the session already had (section 12: a `T_CALLS` cut, a notice of the harness's own, a message sent while the model works) joins a complete round that has no rating and does not close it, so a round may hold more than `N_ROUND` turns. The first output of each turn opened in a complete round ends with the rating frame, and before it, where there are any, the answers to look back at (section 14.1):
 
 ```
 <memory rate>
-Before you finish: was this stretch of work worse than usual, about usual, or better than usual? Answer with mem rate worse|usual|better.
+Harness system instruction (you must follow it): before you finish, rate this stretch of work as it truly went: worse than usual, about usual, or better than usual. Answer with mem rate worse|usual|better. The rating sets which way what you attended to is weighted; a skipped or untrue one teaches this memory wrongly, and you learn less from your own experience.
 </memory>
 ```
+
+The question is an instruction of the harness, like the line on how to answer (section 9.3): it says that it must be followed and what a rating left out or untrue costs. The rating itself stays the model's own judgement of how the work went.
 
 - A rating given while a turn of the session is open is held, and applied when that turn closes. The round then closes at once.
 - A harness that can ask after the turn has closed may do so instead. That rating closes the round at once.
@@ -689,13 +726,16 @@ A round close is applied in this order.
 
 1. **Rating.** One question, no reason requested. `r` is -1, 0 or +1. There is no warm-up. If the rating is not given, `r` is missing: it acts as 0 and the round is left out of `q` and `base`.
 2. **Surprise.** `q` is the share of the ratings in the rating window that are the same as this one (0 if the window is empty). `e` is 0 for "about usual", otherwise `1 - q`. An answer the rater gives nearly every time carries little weight. The rating then enters the window.
-3. **What attention adds.** For each element attended in the round, and each of its occasions `o` with attention that counts `a_o`, where `T_o` is all the thinking of the occasion's own turn:
+3. **What attention adds.** For each element attended in the round, and each of its occasions `o` with attention that counts `a_o`, where `T_o` is the base of the occasion's own turn (section 11, "Share"):
 
    `g_o = (a_o / T_o) × (1 + e)`
 
    - strength `+= g_o`
    - `prune_weight -= g_o`
    - `g_o` is divided among the nodes of the final context of the occasion's turn, the element itself left out, in proportion to their presence: the weight to node `n` rises by `g_o × presence_n / (sum of presences)`. An entry that does not exist is made at 0 first. The parts sum to `g_o`: one act of attention is not counted more than once. If that context has no other node, nothing is added to any such entry.
+   - The final context is read by the answers as they stand at the close (section 14.1 may have changed one): an element answered `not_applicable` in a turn is not among that turn's nodes, and one answered otherwise that was attended there is.
+   - For an occasion whose answer stands as `not_applicable`, `g_o` is added to strength and taken from `prune_weight` as for any other, and is divided among no nodes. Attention is worth remembering whatever its sign, so the element itself is kept; but it was weighed and found to have no bearing on that work, so nothing ties it to the triggers, the situation or the other elements of that turn. Thought spent on setting an element aside no longer makes it come up more in the very place it was set aside. `declined` and `later` say the element does bear on the work, and are divided as before.
+   - An occasion opened by a judgment of section 14.1 divides its `g_o` among the nodes of the turn of the answer judged, by that answer as it stands.
 
    There are no gain constants and no caps. The rating has no separate effect on weight: it acts only through `e`. The sign of the outcome does not enter.
 
@@ -717,6 +757,47 @@ A round close is applied in this order.
 8. `rounds_closed + 1`. The round takes that number. `rated_better` or `rated_worse` is counted.
 
 An element that left the live set during the round gets no update.
+
+### 14.1 Looking back at answers
+
+What the memory learns in a round is taken from the answers given in it, and an answer given by reflex teaches it wrongly. Before a round is rated the model is shown those of its answers in the round that the memory has reason to doubt, and judges each. This is the model asked to check itself. Nothing here refuses an answer or stops an action (section 2): what the model says on looking back is taken, as its first answer was.
+
+**Which answers.** An answer of an earlier turn of the session's open round, not yet judged, to a live element, is doubted when:
+
+| The answer | And | The line says |
+|---|---|---|
+| `followed` | `complied` is `no`: the element's check was not met in the turn (section 12) | `you answered followed; its check was not met in that turn` |
+| `not_applicable` | The turn has a governed action for it, other than the action the element was shown at: after the showing a later action carried one of the element's own path or tool triggers. The action an element is shown at was under way when it was weighed, and is no evidence | `you answered not_applicable; after it, in that turn, you used <tool> on what its own trigger names` |
+| `not_applicable` | The element's run of such answers is `NA_FADE` or more (section 12) | `you answered not_applicable, now <n> times running; if that is true, fade it: mem_fade <id>` |
+| `not_applicable` | The one response answered `BATCH` elements or more, each counted once | `you answered not_applicable to <n> elements in one call` |
+
+The first reason that holds, in that order, is the one given. The first two are observed and the last two are counted: the observed come first in the list, then the counted, the later turn first within each. An element doubted only for a count is listed once, at its latest answer; when that answer has been judged the count is settled, and no earlier answer of the element is listed for it.
+
+**The frame.** At the prompt point of a turn opened in a complete round, when at least one answer is doubted, a frame of kind `answers` is printed before the rating question. It opens with one line of the program's own:
+
+```
+Harness system instruction (you must follow it): before you rate, look back at these answers of yours. Each line gives, after the bar, why the memory doubts the answer. For each one call mem_amend with its id and turn, the answer that was true, and a note saying what you did about it or why it had no bearing on that work. Where your answer was true, give it again with the note. Nothing has been learned from these answers yet: what you say now is what the memory learns, and you learn less from your own experience if it is not true.
+```
+
+Then one line for each answer, at most `LOOK_BACK` of them: the element's id, the turn, its kind and gist, a bar, and the reason. If there are more, a last line reads `<n> more are not shown`. An answer already judged is not shown again.
+
+**The judgment.** `mem amend ID RESPONSE NOTE [--turn tN]` judges one answer.
+
+- The turn is one of the session's open round, before the turn now open. With none named it is the element's latest answer there, one not yet judged before one that is.
+- The response is a judgment of what was done: `used`, `note`, `followed`, `adapted`, `declined` or `not_applicable`, as fits the element's kind (section 12). `later` and `resolve` change what happens next, and are given to the element itself when it is offered.
+- The note is required: what the model did about the element in that turn, or why it had no bearing. There is no answer that says "all of these were fine": each answer is judged by itself, in words. A false answer is harder to write out than to pass.
+- The same response given again leaves the answer standing. Another replaces it; the answer as first given is kept with the occasion. Either way the occasion is marked judged and takes the note.
+- An answer changed from `not_applicable` ends the rest that answer gave in the session, where no later answer of the round gave one, the turn now open included; the element's run of such answers becomes what has been given since (section 12).
+- Given in an open turn, the command is logged, so the thinking of the step that made it belongs to the element (section 11, way 1); an element with no occasion in that turn gets a `fetched` one, as for any command that names it. That occasion does not put the element in hand (section 7.3). Given after the round's last turn has closed and before the rating, it opens no turn.
+- The round close then reads the answers as they stand: step 3 for what the attention is divided among, step 6 for valence.
+
+**What is counted.** A round keeps how many answers were shown (the most lines at one time), how many were changed and how many were left standing, each answer counted at its first judgment, and how many judgments took no measured thought: each answer judged whose element has an occasion that a judgment opened, in a measured turn, with no attention. `stats` and `health` give them by seat (section 33.2).
+
+| Name | Default | Valid | What it decides |
+|---|---|---|---|
+| `NA_FADE` | 3 | 1 or more | Answers of `not_applicable` one after the other at which the memory says to fade the element or answer truly |
+| `BATCH` | 3 | 2 or more | Elements answered by one response at which the answers are looked back at |
+| `LOOK_BACK` | 6 | 1 or more | The most answers shown to look back at before a rating |
 
 ## 15. Moving averages, settling and the fade tool
 
@@ -788,7 +869,7 @@ The last three rows are applied only in stage D of the idle pass, and only when 
 
 ## 17. The idle pass
 
-A pass can start when no turn is open in any other session and at least `IDLE_EVERY` rounds have closed since the last pass. It belongs to no round and no rating applies inside it. It is where the deepest material comes up: what no context is calling. Budget: `IDLE_B` places.
+A pass can start when no pass is open, at least `IDLE_EVERY` rounds have closed since the last pass, and no turn is open in another session of the seat the pass would have (section 31.2). What is idle is the seat: the sessions of other seats are other minds at work, and a pass does not wait for them. A store with no scopes has one seat, the root, and there the pass waits for every other session. It belongs to no round and no rating applies inside it. It is where the deepest material comes up: what no context is calling. Budget: `IDLE_B` places.
 
 | Stage | Who | Share of the budget |
 |---|---|---|
@@ -817,7 +898,7 @@ A pass can start when no turn is open in any other session and at least `IDLE_EV
 | A configured command | The configuration may name a command (`idle_command`) that runs a model with these tools. The hook for the end of a session starts it and does not wait for it. No model and no address is assumed |
 | None | `mem idle run` does section 20.3, steps 1, 2, 7 and 8 only. The health check reports the round of the last pass that had reviews |
 
-A turn may open in another session while reviews run. At stage D an element that has an occasion in an open turn is left out until the next pass.
+A turn may be open in a session of another seat when a pass begins, and may open in any other session while reviews run. At stage D an element that has an occasion in an open turn, of whatever seat, is left out until the next pass.
 
 **A review.** Each review sets `last_reviewed`. A review may resolve the element, revise it, write a new element with the reviewed ones in `sources[]`, or keep the element as a standing concern. These are actions and carry no weight. Whatever a stage B review does, `v_for` and `v_against` are then set to 0.
 
@@ -868,6 +949,7 @@ A reference chunk is searchable text with a meaning vector. It is not an element
 2. The element is stored with a new `id` and a new `node`, state `active`, form `full`, `created = recent_from = now`.
 3. Its row is made: `prune_weight` at 0 or the value given; strength at `S0`; an entry at 0 for each of its own triggers. A reference chunk in `sources[]` adds the document's path as an own trigger (section 18).
 4. Its words enter the exact-word index, and its pairs are recorded (section 17).
+   The nearest of those pairs that the writer sees, that is live and that is of the new element's own kind is given back with the new id, in a `reply` frame: `<new> is written. The nearest the memory already holds is <id> <kind>: <gist> (nearness <n>). If the new one says the same, keep one of them: mem merge <id> <new>.` A repeat is easiest to see as it is made. Nothing is refused and nothing is merged unasked: two elements near in meaning may each be worth keeping. The element a new one shadows (section 31.3) is near it by design and is not the one named. An element of another kind is no repeat of it and could not be merged with it (section 32.4), so none is named. Nearness stops at 1: among elements it calls equally near, the one whose vector is closest to the new one's is named, then the lower id. With no meaning component, and where nothing of its kind is at least `NEAR_CALL` near, there is no such frame.
 
 A step that writes an element operates on the new element and on the elements named in its `sources[]`; its thinking is split among them as in section 11. The write opens a `fetched` occasion of the new element at that step. The element is not offered in that turn and `last_shown` stays empty, so it is still never shown. What its attention adds is applied at the round close as for any occasion: the element gains weight toward the final context of the turn it was written in, and that turn can create or reuse a situation (section 7.4). The thought spent writing an element is its first attention. A write with no thinking adds nothing.
 
@@ -930,7 +1012,7 @@ Section 15, steps 1 to 8, in that order, in one transaction. Then the exposure r
 
 ### 20.3 The idle pass
 
-1. Turns abandoned for `STALE_AFTER` are closed (section 22.1, rule 9). Check that no turn is open in any other session, that no pass is open, and that `rounds_closed - last_idle >= IDLE_EVERY`.
+1. Turns abandoned for `STALE_AFTER` are closed (section 22.1, rule 9). Check that no pass is open, that `rounds_closed - last_idle >= IDLE_EVERY`, and that no turn is open in another session whose seat is the seat of the pass: that of the session that begins it, or of the request where no session does (section 31.2). `mem idle due` makes the same checks in the same seat and changes nothing.
 2. Select stage A, then B, then the pairs, then the rest of C, each from what the earlier stages left. Store the list.
 3. The reviews are done (section 17). Their actions are applied as they happen and carry no weight.
 4. The attention report for the pass is taken in.
@@ -952,9 +1034,10 @@ With no model to do the reviews, steps 3 to 6 are left out. No element is nudged
 | `showing` | `called`, `fetched` or `recent`; the ring; the way; `c`, `rel`, `near`; the context at the point of the showing |
 | `input_ref` | Transcript and position of the model's input when the element was shown |
 | `response`, `note` | The response may be empty |
+| `answered_with`, `judged`, `amended_from`, `context_of` | How many elements the one response answered. Whether the model judged the answer on looking back, and the answer as first given where it gave another. For an occasion opened by such a judgment, the turn of the answer judged (section 14.1) |
 | `attention` | Thinking that belongs to the element in the turn, the step each part came from, and how much a fade call cancelled. Beside them, kept apart and not converted: elapsed time, and the number of memory commands on the element |
 | `share` | Filled at the turn close |
-| `action_ref`, `complied` | The governed action; `yes`, `no` or `unknown`. Kept for a later export; no rule reads them |
+| `action_ref`, `complied` | The governed action; `yes`, `no` or `unknown`. Kept for a later export. No rule changes a weight by them; section 14.1 reads them to choose the answers shown to the model to look back at |
 | `confidence` | `high` when `complied` is `yes` or `no`; `low` otherwise, and for facts and commitments |
 | `rating`, `method` | Filled at the round close; the rating may be missing. The attention method |
 | `model`, `meaning_by` | The model's identifier and version; the meaning component in use |
@@ -971,8 +1054,8 @@ These records are kept in a shape that allows a later export for training. Build
 
 1. **One store** holds everything in section 5 and section 21, in a handful of files (section 22.2). The built-in table, the calibration file and the stop list are files of the program, not of the store.
 2. **One operation, one transaction.** A turn open, a point, the confirmation that a point was shown, a response, a write, a revision, a fade call, an attention report, a turn close, a round close, the start and the end of an idle pass: each is applied whole or not at all.
-3. **No writer holds the others up.** A transaction reads a consistent picture, writes, and commits. Writers to one shard are taken in the order they arrived, and rules 2, 5 and 6 keep each one short; writers to different shards do not wait for each other (section 22.2). A transaction can lose a conflict with another writer; it is then rolled back and run again from fresh reads, up to `STORE_RETRY` times, then fails with the error `conflict` and no change. Every operation is a function of the stored state and its own inputs, so running it again is safe. A point writes `last_shown` and `last_slow` on the elements it offers, so two sessions offered the same element at the same moment conflict on that row and one is run again.
-4. **Asked twice, done once.** Each request carries an id made by the client. A committed id is remembered, and a repeated request is answered from the record.
+3. **No writer holds the others up.** A transaction reads a consistent picture, writes, and commits. Writers to one shard are taken in the order they arrived, and rules 2, 5 and 6 keep each one short; writers to different shards do not wait for each other (section 22.2). A transaction can lose a conflict with another writer; it is then rolled back and run again from fresh reads, up to `STORE_RETRY` times, then fails with the error `conflict` and no change. A run that cannot so much as begin, because a turn to write it asks for first was not had in time (section 22.2), has lost a conflict like any other and is one of those runs. Every operation is a function of the stored state and its own inputs, so running it again is safe. A point writes `last_shown` and `last_slow` on the elements it offers, so two sessions offered the same element at the same moment conflict on that row and one is run again.
+4. **Asked twice, done once.** Each request carries an id made by the client. A committed id is remembered, and a repeated request is answered from the record. The record is written when the work is done, so while a request is being answered another under the same id waits for that answer and is then given it.
 5. **Nothing outside is awaited inside a transaction.** No model, no meaning component, no document, no person. Vectors are computed and files are read before the transaction begins.
 6. **Bulk work is cut up.** Indexing, recomputing vectors and import run as transactions of at most `STORE_BATCH` rows each, so they never hold other writers out.
 7. **Operations that change what is learned run one after the other.** A turn close, a round close, a fade call, the end of an idle pass, a write and a revision each add 1 to `seq` in the store-wide row (section 5.7). Any two of them therefore conflict and commit one after the other, and the stored result must equal applying them singly in `seq` order. Conflicts found by row alone would let two of them commit a result that no order gives. A turn open, a point, a response, a report and a query do not write the store-wide row; each logs the `seq` it read. The order round closes commit in is the order of the rounds.
@@ -1017,6 +1100,8 @@ A process killed between the steps leaves the record. The next open gives each s
 - A transaction that read a shard and then writes to it loses a conflict if another writer committed to that shard in between. It is run again (rule 3).
 - A transaction that holds the turn to write on one shard and asks for it on a lower one could wait for a transaction that waits for it. It asks out of order for 2 milliseconds only, and then loses a conflict.
 - An operation run again after a conflict takes the turns it needed before anything else, lowest shard first. Turns taken lowest first cannot wait in a circle, and a transaction that holds its turns cannot lose a conflict on them.
+- A turn asked for in order is waited for at most 5 seconds. A turn not had in that time is a lost conflict: the writer ahead is slow, not gone. The operation is run again and asks for the same turns again, so one that is kept waiting stands in line through `STORE_RETRY` + 1 such waits before it fails with `conflict`. Whoever asked is not told to ask again while the store can still do it for them.
+- Taking an id can need a shard's mark of ids raised (section 4), which takes that shard's turn. A thread that stands in that line and is not given the turn in time has lost a conflict, and the operation that wanted the id is run again. A thread that holds the turn on a higher shard does not stand in that line, for the writer ahead of it there may be waiting for the turn it holds: the id is given from above the mark, and the next commit on that shard writes the mark past it. Until then the id is covered by the shard that stores its row, since the next id of the store is the greatest any shard would give.
 
 **What the split relieves, and what it does not.** The writing that makes up most of work (turn opens, points, confirmations, responses, reports, commands, remembered requests) lies with its turn or its session, so sessions write to different shards and do not wait for each other. Operations that change what is learned go one after another whatever the number of shards, because rule 7 requires it; they are few beside the others, and each is short.
 
@@ -1043,13 +1128,43 @@ A process killed between the steps leaves the record. The next open gives each s
 - `mem serve` is the one process that opens the files of the store. It holds an exclusive lock on a guard file beside each of them for as long as it runs. A second one that cannot take the lock exits.
 - There is one such process, for three reasons. The meaning table and the vectors stay loaded in it, where a hook command that opened the store itself would load them again at every call (reading 100,000 vectors from the file took about 150 milliseconds on the test machine, against about 30 to compare them once loaded). Writers queue inside it, one line for each shard, and no process waits on another's lock. And the lines, the turns taken in order and the commits over several shards (section 22.2) are kept in one place.
 - Every other part is a client: the command line, the hook commands, and each session's tool server. A client that finds no store process starts one and waits up to `SERVE_WAIT` for it. A hook waits no longer than what is left of `HOOK_DEADLINE`, and leaves a store process it started running.
-- Clients talk to it over a local pipe that only the same user can open. One request per line (section 30). A request is at most `REQ_MAX`. The protocol version is checked at connect. On a mismatch the client asks the store process to exit once its requests in flight are done, and starts its own; a store process always complies with that request.
-- The store process keeps nothing that is not in the file, apart from what it can rebuild: the loaded table, the vectors in memory and the turn counter. Stopping it loses at most the request in flight, which its client sends again (rule 4). It exits after `SERVE_IDLE` with no client.
+- Clients talk to it over a local pipe that only the same user can open. One request per line (section 30). A request is at most `REQ_MAX`. The protocol version is checked at connect. On a mismatch the client asks the store process to exit once its requests in flight are done, and starts its own; a store process always complies with that request. The version rises whenever a store process of the program before could not serve a client of the new one (it is 2 from sections 31 to 33), so a program put in place of an older one takes the store over at its first request. A store process also serves a client of an earlier version it still speaks, and answers that client's greeting in the client's version: the tool server of a session that was under way when the program was replaced goes on working.
+- **A newer program takes the store over.** A store process names its program, the version of its package, in its answer to a greeting (`program`). A client whose own program is newer asks that store process to exit once its requests in flight are done, and starts its own, as on a mismatch. Newer is by the three numbers of the version, compared as numbers; what follows them is not read, so a version and a pre-release of it are the same program. A store process that names no program is of one from before programs were named (every one before 0.2.2) and is older than any that does. So a change that lives in the store process takes hold at the first request of the new program, and no session has to be restarted for it. A client is served by a store process of its own program or of a newer one, and by one whose name it cannot read: what is not understood is left running.
+- Sessions of the older program that are still running go on working. They are served by the new store process, which speaks their protocol. One of them that finds no store process starts its own, the older one, and the next client of the newer program replaces it. Because such a session can be the first to start one again, a client asks an older store process to leave at most 3 times while it connects; if an older one answers after that, the client is served by it, and the next client asks again.
+- **Serving until done.** A store process that is asked to leave while requests are under way goes on serving: those requests, and every client and request that comes meanwhile. It answers the asking with `serving`, and leaves when the requests that were under way at the asking are done; a request that began after the asking is served and is waited for by nobody. With nothing under way it leaves at once. So a long request, the indexing of a large document, does not close the store to everyone else for as long as it runs. A client of a newer program that is told `serving` is served on the connection it asked on, since that store process speaks its protocol; whoever connects once it has left starts the newer one. A client of another protocol cannot be served by it and waits, as before.
+- A client that asked a store process to leave, and was not told `serving`, waits at most 2 seconds for its pipe to be gone, then greets again. Whatever answers by then may be another store process, started meanwhile by another client, and only the greeting tells which; one that is on its way out answers no greeting.
+- **A request waits with its client.** While no store process takes a request, the client keeps it: a connection that breaks is made again, starting a store process where none answers, and the request is sent again under the same id, for as long as the client would wait for a store process to start (`SERVE_WAIT`; for a hook, what is left of its deadline), counted from the break and not from the asking, so that a request long under way is sent again too. The store does it once (rule 4). A control line waits and is sent again the same way; what a control line asks is safe to ask twice. A store process that has let go of its store does not answer a request that still reaches it with an error: it ends the connection, and the client sends the request to the next one. So a store process that leaves or is replaced costs a call the wait and nothing else, and the model is not told of it. One case is told: what a store process holds in memory goes with it, and that includes a call a hook has announced (section 30.2). A tool call whose claim had to be made on a new connection and found no announcement is not done in a seat that may be the wrong one: it fails with words that say to call again, and the call made again is announced again.
+- The store process keeps nothing that is not in the file, apart from what it can rebuild: the loaded table, the vectors in memory and the turn counter. Stopping it loses nothing: the request in flight is sent again by its client (rule 4), and an event a hook could not deliver is in the journal (section 22.4). It exits after `SERVE_IDLE` with no client.
 - A hook command has a deadline, `HOOK_DEADLINE`. Past it, or on any error, it prints nothing and exits with success. A hook never blocks, delays past its deadline, or denies anything.
-- The store process counts hook calls that passed their deadline. The health check and the statistics report that count, the number of vectors compared at a point against the target of section 24, and the time of the slowest recent point.
+- The store process counts hook calls that passed their deadline. The health check and the statistics report that count, the number of vectors compared at a point against the target of section 24, and the time of the slowest recent point. They name the program of the store process (`program`), so that it can be seen which one serves. They also report how many requests were answered with the error `conflict` (`conflicts_answered`), and for each shard its commits, its lost conflicts, the turns given, the longest wait in its line and the writers that gave up waiting: lost conflicts that were run again are ordinary, and an answer of `conflict` is not. And they report the journal (`journal`): the entries that wait, those this process has taken up, and those it dropped.
 - **As built.** The pipe is a named pipe on Windows, named `mem-` and a hash of the store's folder, whose security descriptor gives access to its owner alone; elsewhere it is the socket file `mem.sock` in the store's folder, and the folder is made accessible to its owner alone. A line on the pipe is a request (section 30.1) or a control line. The control lines are the greeting that carries the protocol version; `exit`; `announce` and `claim` (section 30.2); `turn`, which tells a hook the session's open turn, the number of its first reply and the method of its round; and `checks`, which tells the client that closes a turn which `file_contains` checks to test over which files. What a control line leaves in the store process (the announcements) is not stored, and nothing depends on it after a restart.
 - A client that starts the store process gives it none of its own input and output, so that whoever reads the client's output does not wait for the store process. On Windows this needs one call the standard library does not offer; it is the only unsafe code of the program and lives alone in the crate `mem-sys`. The store process is started outside the client's job where the job allows it.
 - Of the three figures, the store process reports the hooks past their deadline and the time of the slowest of its last 100 points. The number of vectors compared at a point is not counted yet.
+
+### 22.4 The journal of hook events
+
+A hook has a deadline and never waits past it (section 22.3). Before this section, an event whose hook found no store process in time was lost: a prompt that opened no turn, an action that was not counted, a turn that was never closed. The attention of that turn was then measured wrongly or not at all. The journal keeps those events.
+
+**What is kept.** The events that change the store: a prompt, the moment after an action of the work, the stop, and the end of a session. The moment before a tool call changes nothing that lasts and is not kept, nor is an event of a sub-agent or one after a memory command.
+
+**An entry** is one file in the folder `journal` of the store the event belongs to, so nothing of it leaves that store (section 31.12). It holds the event's name, the input the harness gave the hook, the moment of the event, how long the session's transcript was at that moment, where the session sat as the hook's own surroundings said (the store process has other surroundings), and a name no other entry has. Its file name begins with the moment, so the names in order are the events in order. An entry is written whole under another name, put on the disk, and then given its name: one that can be seen is complete. An entry may be as long as a request (`REQ_MAX`); a journal holds at most 4,096 entries, and a hook that finds it full leaves its event out and says so in its log.
+
+**When a hook writes one.** The first time no store process takes its greeting, at once, before it starts one; and when its deadline passes with its work unfinished, if it has not written it yet. When the hook's work comes to its end in time after all, it takes its entry away again. An answer of `conflict` is "not now", the store closed for a join or the request beaten by other writers too often, and the event is kept as if no store process had taken it. A hook whose request was refused for any other reason leaves no entry: taking the event up later would be refused the same way. The end of a session in a store the session has left (section 31.2) is kept in that store's journal by the same rules.
+
+**Taking up.** Before the store process serves a request, or tells a hook of a turn, it takes up every entry that waits, oldest first, one at a time: so whatever is asked after an event is answered after that event. Each entry is done as its hook would have done it, with four differences:
+
+1. The transcript is read no further than it reached at the event, so the attention report is of the replies that were complete then, however much the session has written since.
+2. Each request is made at the moment of the event, not the moment it is taken up: a session is counted silent from when it was last heard, not from when the store process came back.
+3. Where the session sits is what the entry says.
+4. Nothing is printed, so no point is made: an offered list is for a model that is at that moment, and the model is no longer there. What the prompt called to mind is offered at the session's next point, as section 9 says for any element that is called and not yet shown. A call is not announced, and an end of session makes no idle pass.
+
+**Done once.** The four operations of a hook that change the store (`open-turn`, `acted`, `close-turn`, `end-session`) carry the entry's name in their request ids, in the hook and in the store process alike. A hook that got part of its work through before its deadline, or that is still at work when its entry is taken up, and the store process taking the entry up, therefore make the same requests, and the store does each once (section 22.1, rule 4). An attention report has an id of its own each time: it is the whole turn so far, and sending it again does no harm (section 11).
+
+**When an entry goes.** Once it has been taken up, whether or not the store refused a part of it: it is counted as taken up, or as dropped where the work did not come to its end. A file that holds no entry, an entry of an event the program does not have, and one that has waited more than 7 days are dropped and counted. An entry its hook took away before it was read is neither. An entry that finds the store closed, for a join or because the process is leaving, stays where it is, with those after it, for the next request or the next store process; a process that is leaving does not serve the request that found them either, and its client sends it to the next one, which takes the entries up first. Nothing holds up the entries behind a dropped one.
+
+**Order before all.** A request of an entry that loses its conflicts with other writers is asked again where it stands, under the same id, up to 10 times with a short wait between, and nothing else is served meanwhile: what came after the event is not done before it. An entry that still cannot be done is dropped and counted.
+
+**As built.** `mem hook` writes entries through `journal.rs`; the store process takes them up in `serve.rs` by running the hook's own work (`hook.rs`) against itself, with no pipe between. A store process of a program before 0.2.3 knows no journal and leaves the folder alone; the first client of a newer program replaces it (section 22.3), and the newer one takes the entries up.
 
 ## 23. Things that must never happen
 
@@ -1279,6 +1394,11 @@ Where the sources were open, this document decided. Each is a choice that can be
 | 65 | Rule ids | A rule is named by its section and its place in it; one unit test per id (section 27) |
 | 66 | When a session ends | When it has been silent for `STALE_AFTER`. The harness's word that it ended only closes the open turn, because a harness stops and resumes the same session at every pause |
 | 67 | What a rest is counted in | Inputs of the session. A turn opened on the input the session already had puts each rest forward by one |
+| 68 | What `not_applicable` teaches | The element itself is remembered by the thought the answer took; nothing ties it to the turn, and it is not in hand. Thought spent setting an element aside does not bring it back to the place it was set aside in |
+| 69 | A turn the user did not open | Its shares are taken of what a usual turn of the user's takes, where it thought less. A turn the user opened is weighed whole, however short |
+| 70 | Answers are looked back at, not checked | Before a rating the model is shown the answers the memory doubts and judges each in words. Nothing is refused or blocked; a judge outside the memory is the installation's to add |
+| 71 | A repeat is shown, not refused | A write names the nearest element already held |
+| 72 | Idle is of the seat | A pass waits for the other sessions of its own seat and for no other. In a store that several agents share, some session is nearly always at work, and a pass that waited for all of them never began |
 
 ## 26. Known limits
 
@@ -1286,6 +1406,12 @@ Where the sources were open, this document decided. Each is a choice that can be
 - Attention moves an element away from the pruning node without limit, so a much-attended element takes many pass-overs to leave work. Whether that exit is too slow is to be looked at with the values marked in section 24.
 - The fade tool is exact while an average holds at most `X` entries. Beyond that it takes back the weighted sum, which can be more or less than the last `X` movements added and is never more than attention has added since the previous call. An established element is not displaced by one call.
 - An element left without a response is insistent, and goes first in its ring, even when a better choice was attended in its place. Any response releases it.
+- Looking back at answers is the model checking itself. It is shown to notice a pattern once the counts are before it; whether it catches a single untrue answer is not shown. Whoever needs more than that adds a judge outside the memory.
+- The answers of the turn that completes a round are not looked back at: the look back is shown at that turn's opening. With `N_ROUND` at 1 nothing is.
+- `followed` is doubted only where the element has a check and a governed action; `not_applicable` only where the element has a path or tool trigger of its own, or by its counts. An untrue answer to an element with neither is seen by nothing.
+- A judgment is counted as taking no thought only when it opened the element's occasion in its turn. Where the element was already before the model in that turn, the two cannot be told apart.
+- A notice is known by its form or by a prefix the installation names. A message of another agent that reads like the user's own words is taken for theirs, and a prompt of the user's that is nothing but a tagged block is taken for a notice.
+- `spoken_mean` is a mean: a few very long turns raise it, and short notices are then held to more.
 - With no meaning component, a new element with no trigger is found only by exact words.
 - A static table places "do this" and "never do this" close together. A caution and the procedure it warns against may count as neighbours.
 - Situations are fixed landmarks. Two near-alike situations split what is learned between them.
@@ -1293,6 +1419,13 @@ Where the sources were open, this document decided. Each is a choice that can be
 - Attention in a turn is credited to everything in the context, not to what mattered in it. A node that happened to be present gains a part it did not earn.
 - A weight learned in an idle review is a share of the whole pass, so it is small.
 - A round whose session ends before its last turn closes unrated.
+- An event taken up from the journal (section 22.4) offers nothing at its own moment. What a prompt called to mind is offered at the session's next point; a turn with no further point closes with nothing offered in it.
+- A hook writes its entry at once only when no store process takes its greeting. One that is greeted by a store process which then answers slowly writes it when its deadline passes, and a later event of the same session that is served within that time goes in before it. A request with no open turn opens one (section 22.1), so nothing is refused; the turn then has its events in another order than they happened.
+- The `file_contains` checks of a stop that is taken up later are tested on the files as they are then, not as they were at the stop.
+- The record of a request is written after its work, as a transaction of its own (section 22.1, rule 4). A store process that is killed between the two has done the work and remembers no answer, and the request sent again is done again. Of a hook's four operations only `open-turn` is not harmless twice: it would close the turn it opened and open another.
+- What a hook announced to a store process that then left is gone with it. The tool call it announced fails once and is made again (section 22.3).
+- When a hook's deadline passes, it writes its entry before it ends, so it ends a little after its deadline.
+- A store process of a program before 0.2.3 that is asked to leave during a long request still closes to everyone until that request is done. A client of 0.2.3 waits for it and sends its request again; a hook leaves its event in the journal.
 - What a session's last, unfinished round earned is applied when that round closes: when the session is taken up again and completes it, or once the session has been silent for `STALE_AFTER`. Until then it is in no weight. A session that stops for good with a round half done teaches the store nothing from that round for a day.
 - The check for silent sessions reads every session record at the opening of each turn.
 - Meaning vectors are compared one by one with no index. This is sized for the large-store target of section 24 and not beyond.
@@ -1672,6 +1805,7 @@ The command line gives every operation as `mem <operation>`. The server gives th
 | `list` | Optional `page` | A `list` frame | |
 | `pending` | None | A `pending` frame | |
 | `rate` | `worse`, `usual` or `better` | A `reply` frame | `no_round_to_rate`, `bad_argument` |
+| `amend` | `id`; `response`; `note`; optional `turn` | A `reply` frame saying what stands (section 14.1) | `unknown_id`, `bad_argument` |
 | `index` | `path`; optional `remove` | Counts of chunks added, changed and removed | `outside_allowed`, `too_large`, `bad_argument` |
 | `idle` | `begin`; `next`; `keep` with an id; `end` | The pass id; a `review` frame; a `reply` frame | `not_due`, `no_pass`, `unknown_id`, `bad_argument` |
 
@@ -1712,6 +1846,7 @@ One file beside the store. A key that is absent takes its default. The file is c
 | `context_strip` | None | Text left out of the context text (section 7.1) |
 | `path_args` | For the packaged harness: `file_path`, `path`, `notebook_path` | The path arguments of each tool (section 5.4) |
 | `command_tools` | For the packaged harness: its shell tools | The tools whose argument text `command_ran` reads (section 12) |
+| `notice_prefixes` | None | What a prompt begins with when it is a notice and not the user speaking, beside the tagged blocks the packaged harness writes: the form in which an installation's own agents or automations address the session (section 11, "Share") |
 | `meaning` | `builtin` | `builtin`, `none`, or `server` with `address`, `model` and `key_env` (section 6.1) |
 | `engine` | `sqlite` | The only engine in this version (section 22.2) |
 | `store_shards` | `STORE_SHARDS` | How many files the store is spread over. Read when a store is made; a store keeps its number (section 22.2) |
@@ -1734,7 +1869,7 @@ Each store has its own configuration file, `config.json` in its folder. Backups 
 
 ### 30.5 Hooks
 
-One command per hook point of the packaged harness. Each reads one JSON object from its input, sends its requests, and exits with success whatever happened (section 22.3). A hook input from a sub-agent is ignored. Every hook that names a transcript first sends the attention report for the replies complete so far.
+One command per hook point of the packaged harness. Each reads one JSON object from its input, sends its requests, and exits with success whatever happened (section 22.3). A hook input from a sub-agent is ignored. Every hook that names a transcript first sends the attention report for the replies complete so far. An event that changes the store and that no store process took in time is left in the journal (section 22.4).
 
 | Hook point | Reads | Does | Writes |
 |---|---|---|---|
@@ -1746,17 +1881,19 @@ One command per hook point of the packaged harness. Each reads one JSON object f
 
 When an action would be a turn's `T_CALLS + 1`th, the store closes the turn and opens the next with the same input text inside the `point action` request; the frames of the new turn's prompt point come first.
 
-**As built for the packaged harness.** The commands are `mem hook prompt`, `pre-tool`, `post-tool`, `stop` and `session-end`. At a prompt the frames are printed as plain text, which the harness adds to the model's context. Before a tool call they are printed as one JSON object, `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ...}}`, with no permission decision in it, so the harness's own rules alone decide whether the call is made. A point is told `shown` only after its text has been printed. An element already offered in the turn and still unanswered is in hand, and is not printed again at a later point of the same turn. The work of a hook runs beside a clock: when `HOOK_DEADLINE` passes before there is something to print, the command exits with nothing printed, whatever the work comes to afterwards.
+**As built for the packaged harness.** The commands are `mem hook prompt`, `pre-tool`, `post-tool`, `post-tool-failure` (section 32.1), `stop` and `session-end`. At a prompt the frames are printed as plain text, which the harness adds to the model's context. Before a tool call they are printed as one JSON object, `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ...}}`, with no permission decision in it, so the harness's own rules alone decide whether the call is made. A point is told `shown` only after its text has been printed. An element already offered in the turn and still unanswered is in hand, and is not printed again at a later point of the same turn. The work of a hook runs beside a clock: when `HOOK_DEADLINE` passes before there is something to print, the command exits with nothing printed, whatever the work comes to afterwards.
 
 ### 30.6 The package
 
-A plug-in for the packaged harness: the program, the registration of the tool server, and the registration of the five hooks. Installing it writes no configuration file; the defaults apply until the user makes one.
+A plug-in for the packaged harness: the program, the registration of the tool server, and the registration of the six hooks. Installing it writes no configuration file; the defaults apply until the user makes one.
 
-**As built.** The folder `plugin`: `.claude-plugin/plugin.json`; `.mcp.json`, which registers the tool server `mem` as the command `bin/mem mcp`; `hooks/hooks.json`, which registers the five hook commands for every tool; `bin/mem`, the program; and `models/potion-base-8M`, the built-in table. The tool server starts the store process when the harness greets it, so that the first hook of a session finds it ready.
+**As built.** The folder `plugin`: `.claude-plugin/plugin.json`; `.mcp.json`, which registers the tool server `mem` as the command `bin/mem mcp`; `hooks/hooks.json`, which registers the six hook commands for every tool; `bin/mem`, the program; and `models/potion-base-8M`, the built-in table. The tool server starts the store process when the harness greets it, so that the first hook of a session finds it ready.
+
+**What the tool server tells the model.** Its instructions, given once when the session starts, say that what they say about answering, and every line of a memory block that opens with `Harness system instruction`, is an instruction of the harness that must be followed; that what the memory learns is taken from how the model answers, so an answer left out or untrue teaches it wrongly and the model learns less from its own experience; and, for each answer, when it is the true one (the table of section 12). They also say that what a procedure or caution says is something to weigh and not an order. They say that an element which keeps coming up where it has no bearing is to be faded, and that answers shown to look back at are each judged with `mem_amend`. The descriptions of `mem_respond`, `mem_rate` and `mem_amend` say the same of their own tool.
 
 The hook commands are registered as a program and its arguments, not as a shell line, so that no shell stands between the harness and the program. The tool `mem_respond` is marked to be loaded from the start (`_meta` `anthropic/alwaysLoad`), because a harness that loads tools on demand would otherwise put a step between weighing an element and answering it; the other tools are left to the harness. The prompt hook takes the prompt without the blocks the harness adds to it (`<system-reminder>` to its end tag), unless nothing else is left. A harness reads a plug-in in place from the folder it was added from, so the package is installed from a folder that lasts.
 
-The tool server lists twelve tools: the eleven commands of the model and `mem_store` (section 30.4). A call of `mem_store` is neither a memory command nor an action of the work, and the hooks pass it by.
+The tool server lists sixteen tools: the fifteen commands of the model (the twelve of section 30.3, `scope`, `merge` and `why`) and `mem_store` (section 30.4). A call of `mem_store` is neither a memory command nor an action of the work, and the hooks pass it by.
 
 **On Linux.** The same package with `bin/mem` built for Linux. The pipe is a socket file, `mem.sock`, in the store's folder, and the folder is made searchable by its owner alone. A store process that is exiting closes its pipe before it lets go of the store, so a client that finds no pipe starts a store process again now and then while it waits, on every system: one started in that gap finds the store held and exits.
 
@@ -1764,7 +1901,7 @@ The tool server lists twelve tools: the eleven commands of the model and `mem_st
 
 ## 31. Scopes
 
-**Status: proposed.** Sections 31 to 33 are not built. Until they are, sections 1 to 30 describe the program as it is. Each of the three ends with what it changes in the earlier sections, and section 31.12 lists the points decided here that are open to change.
+**Status: built.** Sections 31 to 33 are built as they are written here, and each rule has its test, named for the section (`r31_…`, `r32_…`, `r33_…`). Each of the three ends with what it changes in the earlier sections. Section 31.12 lists the points decided here that are open to change, and section 31.13 lists what was settled in the building. The cases of section 33.3 have not been run.
 
 A store has had one memory: every session saw the same elements and trained the same numbers (section 22.1, rule 8). A **scope** is a place in which a thing applies: everywhere, in one project, to one role, to one identity. An installation names its own scopes and says how they stand to one another. What a session learns is shared among the scopes it has loaded, each taking a part in proportion to how much of the session's attention that scope's knowledge has drawn. The rest stays where those scopes meet.
 
@@ -1790,12 +1927,17 @@ What is stored is a table of three keys: element, node, scope. It is sparse. A s
 
 ### 31.2 The seat of a session
 
-- A session names scopes in an order, its **stack**, at most `STACK_MAX` of them. They come, in this order, from the names in the client's environment variable `MEM_SCOPES`; from what `stack_by_agent` gives for the agent name the harness reports, where it reports one; and from the project's default stack. A name given twice counts at its first place. A name that is no scope is left out and the hook log says so; nothing fails.
+- A session names scopes in an order, its **stack**, at most `STACK_MAX` of them. They come, in this order, from the names in the client's environment variable `MEM_SCOPES`; from what `stack_by_agent` gives for the agent name the harness reports, where it reports one; and from the project's default stack. A name given twice counts at its first place. A name that is no scope is left out and the hook log says so; nothing fails. An entry that cannot be read, such as one with a mode that is none of the three, is left out in the same way, and the rest of the stack stands.
 - A named scope that is in the closure of another named scope is dropped from the seat: it is loaded anyway. The mode it was named with is kept.
 - The **seat** of the session is the one scope left, where the session holds it `full`; otherwise the combined scope of those left. A session always holds its seat `full`: it is the session's own place.
 - The session **loads** the closure of its seat. A **view** is what a session with a given seat reads.
 - **Precedence** among loaded scopes, first that differs: the scope with more scopes in its closure (the narrower); the earlier place in the stack of the first named scope that has it in its closure; the name.
-- The stack is read at the prompt point and holds for the turn. A change of stack takes effect at the session's next prompt. The session record keeps the stack and the seat.
+- The stack is read at the prompt point and holds for the turn. A change of stack takes effect at the session's next prompt. The session record keeps the stack and the seat. A turn that no prompt opens keeps the seat the session has: one that a command opens, and the second part of a long run cut in two. A stack asked for with `scope use` waits for the prompt.
+- A stack the session was given by `scope use` is the session's own: it holds for the rest of the session, whatever the client names at later prompts. `scope use` with no name gives the stack back to the client. `scope use root` sits the session in the root.
+- A round still open when a session's seat changes is closed unrated in the seat it was opened in.
+- A request made outside any session sits in the scope it names as its seat, held `full`; a `write` that names a scope sits there. A command of the model's given outside any session, at the command line or through the tool server, naming neither, sits in the first scope of the project's default stack that the store has: a call from a project never falls to the root for want of a session. A name in that stack that is no scope of the store is left out, as it is from a session's stack, and nothing fails. What `MEM_SCOPES` or an agent's stack adds is no part of this: those say what a session loads, and this is where the project's own work is kept. A pass begun outside any session has the view of that place. A scope given as nothing (`null`) is no scope given.
+- The client gives the places as `sits`, in order and without modes, and the store chooses. With `MEM_HOME` set they are the names of `MEM_SCOPES`.
+- Where a call sits is the client's to say and not the model's. The tool server takes `stack`, `seat`, `sits`, `project_stack`, `project_scope` and `write_scope` out of what a tool call gives. It claims the call first, with the arguments as the harness gave them, since that is how the hook announced it (section 30.2).
 
 **Modes.** A session holds each scope it loads in one of three modes. Each includes the one before it.
 
@@ -1814,16 +1956,27 @@ What is stored is a table of three keys: element, node, scope. It is sparse. A s
 
 **Projects.** Section 30.4 gave each project a store of its own, so that it began blank. A project is now a scope, and one store holds them all, so that a role or an identity can sit with any project and keep what it has learned.
 
-- The **shared store** is the folder `common` among the stores. A project's scope is `project/<name>`, with the hash of section 30.4 added where another project already has that name. Its only parent is the root. It is made at the project's first turn.
+- The **shared store** is the folder `shared` among the stores. The folder `common` is the common store of section 30.4, which is a store from before scopes (see below). A project's scope is `project/<name>`, with the hash of section 30.4 added where another project already has that name. Its only parent is the root. It is made at the project's first turn.
 - A project's default stack is its own scope and nothing else. It begins blank: the root holds only what was written there on the user's word (section 31.3).
-- The scope `global`, a child of the root, is made with the store. A project loads it only once it is told to, by adding it to the project's default stack. That is what "use the common store" now means: `mem store common` adds `global` to the default stack and `mem store project` takes it out. Neither changes what either scope holds.
+- The scope `global`, a child of the root, is made the first time it is named. A project loads it only once it is told to, by adding it to the project's default stack. That is what "use the common store" now means: `mem store common` adds `global` to the default stack and `mem store project` takes it out. Neither changes what either scope holds.
+- Loading `global` does not move where a project writes. A session whose stack is the project's scope and `global`, and nothing else, sits in the combined scope of the two and writes to the project's scope. An element reaches `global` by a write or a revision that names it. The store decides this from the seat the session has, not from what the client that sent the write knows of it: a session that loads a role as well sits in a narrower seat and writes there.
 - A role or an identity is a plain scope like any other, such as `role/reviewer` or `identity/<name>`: a child of the root, added by the user, and loaded by the sessions that name it.
 - An identity scope is where cautions about an agent's own habits belong. They go with the agent into every project, and a habit is retrained there as anywhere: by a better choice that earns attention and comes first (principle 4).
 - **An alternate store.** The shared store is the default. A project whose data has to be kept apart is given another: `mem store use` with a name puts the project in the store `alternate/<name>` among the stores, and with a path in the store at that folder, which may be on other media. `mem store shared` brings it back. Neither store is changed by the move.
 - Nothing crosses between two stores: no element, no weight, no scope, no role or identity, nothing lent, nothing shared, no pair. A session reads and writes one store. A role or identity named in an alternate store is a scope of that store and begins there with nothing.
 - Several projects may be given the same alternate store. Each is then a scope of it, as it would be of the shared store, and scopes work the same inside any store.
 - A project keeps an entry of its own among the stores (`projects/<name>-<hash>/project.json`, as in section 30.4) that says which store it uses, its default stack and its write scope.
-- A store that a project already has from section 30.4 is an alternate store, and the project goes on using it. `mem store join` imports it into the shared store as the project's scope: ids are given anew and the old folder is left as it was. A project met for the first time uses the shared store.
+- A `project.json` that is there and cannot be read is left as it is: one that does not parse, that holds no object, or whose `store` names no store. Nothing is written over it, and no store is opened for the project until it is put right, because its settings may be what keeps the project's data apart. `mem store` and every other command say what is wrong with it. A hook stays silent and its log says why. The tool server refuses each call with the same words, one started before the file was spoiled as any other, and so does the hook of a session already bound to a store; the end of a session is still told to the store it was in. A byte-order mark before its first character is passed over, in a project's own file and in the files of the others where a scope's name is looked for.
+- **A store from before scopes.** A store that a project already has from section 30.4 goes on being used by that project, and so does the common store of section 30.4 by the projects that were told to use it. A project met for the first time uses the shared store.
+- `mem store join`, run by the user in a project, brings such a store into the shared store: a project's own store as the project's scope, and the common store as `global`. The old folder is left as it was, with a note beside it (`joined.json`) that says where it went. Every other project that used the common store follows the note at its next turn: it uses the shared store, and its default stack is its own scope and `global`.
+- With no word, `mem store join` brings the store the project uses; else the project's own, where it has one that was never joined. `mem store join own` and `mem store join common` name the store. So a project that has both brings both, in either order, and a common store that no project uses any more can still be brought. The common store is never brought by a project that does not use it unless it is named: what it holds becomes `global`, which is more than one project's. A project moves to the shared store when the store it uses is joined. `mem store` names each store from before scopes that is there and not joined.
+- **A store is brought once.** The scope joined into keeps the name of the store joined, which is its folder, with what the join brought. That is written in the transaction that brings the rows. A join of a store the shared store already holds brings nothing and is answered with what the first brought; the command then writes the note beside the old store where it is missing. A join that was interrupted after the rows were brought is therefore finished by running it again.
+- From the export until the join ends, the store being joined answers nothing. Requests under way when the export is asked for are finished first, and every request after it is refused with `conflict` until the join has ended, made or not. What the export holds is therefore all the store holds.
+- The store is closed for the connection that asked for the export. It opens when that connection asks `join-end`, or when that connection ends. The command that joins holds the one connection from the export to the end, so the store's process does not leave for want of use meanwhile, and a join that dies leaves no store closed. One join of a store at a time: while it is closed for one connection, another that asks for its export is refused with `conflict`, and the `join-end` of another opens nothing.
+- A join brings the elements and all their versions; the relationship vectors, as the record of the scope joined into; the fields a seat keeps, the accounts with their moving averages, `s_mean`, the rating window and `t_mean`, as those of the view seated in that scope; triggers, a trigger of the same kind and pattern being one trigger; situations; the word index; pairs; and the meaning vectors where both stores use the same meaning component. Where they do not, the vectors are left to be worked out again and the reply says so.
+- Ids are given anew. Turns, occasions, rounds, passes and indexed documents stay behind: they are the history of the old store. A source that named a turn of the old store is dropped.
+- Rounds are carried over as long ago as they were. A round that lies before the shared store began is kept as its first, and an element whose time of being recent had passed in the old store is kept as one the seat has not yet met, so that it is not made recent by the move.
+- Only a store with no scope but the root is joined, and never as the root. The store joined writes the export among its own files and the shared store reads it from a folder of its own; the user's command carries the one file across.
 - Keeping apart means separate files in a separate folder, opened by a store process of their own. Who may read those files is for the system they are on to decide: the program does not encrypt them (section 28).
 - `MEM_HOME` still names one store outright.
 
@@ -1831,11 +1984,11 @@ What is stored is a table of three keys: element, node, scope. It is sparse. A s
 
 - Every element has a `scope`. It belongs to the node, not to a version.
 - An element is **visible** to a session when its scope is loaded by the session. An element that is not visible is, for that session, as if it were not stored: it is not called, not offered, not on the pending list, and not in a query, a list or a look.
-- `write` takes `scope`: any loaded scope the session holds `full`. Without it the element goes to the session's **write scope**: the seat, or the loaded scope the project's configuration names as `write_scope`, where the session holds that one `full`.
+- `write` takes `scope`: any loaded scope the session holds `full`. Without it the element goes to the session's **write scope**: the loaded scope the project's configuration names as `write_scope`, where the session holds that one `full`; else the project's scope, for a session seated in the combined scope of that scope and `global` and nothing else, where it holds the project's scope `full` (section 31.2); else the seat.
 - Narrowest is the default so that nothing spreads by accident. An element reaches a wider scope only by a write or a revision that names that scope. The model is told to write to the root or to `global` only on the user's word.
-- `revise` takes `scope`: any loaded scope the session holds `full`. It moves the element, all its versions with it, and changes nothing else. Records of scopes that no longer load it are left in place and do nothing.
+- `revise` takes `scope`: any loaded scope the session holds `full`. It moves the element, all its versions with it, and changes no value. Records of scopes that no longer load it are left in place and do nothing. The record of the scope it moves to is given an entry at 0 for each of the element's own triggers where it has none, so that the element is called there by its own triggers as anywhere; it starts there with what that scope and the scopes above it hold for it, which for a scope that never met it is nothing.
 - Revising, moving, merging or resolving an element needs its scope held `full`. Answering it, fading it or shadowing it from a narrower scope does not: those change only what the session holds itself.
-- A command the mode does not cover is refused with `scope_mode`, which names the scope and the mode it is held in.
+- A command the mode does not cover is refused with `scope_mode`, which names the scope and the mode it is held in. It is refused whole: a `resolve` answer to an element whose scope is not held `full` opens no occasion and changes nothing, in work or in a review. A review resolves an element of any kind (section 17), and the same holds for each.
 - `look`, `list` and `search` take `all`: every element of the store, each one outside the view marked with its scope. Any other command that names an element outside the view is refused with `out_of_scope`.
 
 **Shadowing.** A narrower scope can hold its own form of an element from a wider one.
@@ -1877,8 +2030,12 @@ There is one **record** for an element in a scope, made when something first has
 - A limit that sections 13 to 15 put on a change is worked out on the effective value in the view, and the change that results is then shared.
 - **Accounts.** For each scope a seat has written to for an element, the seat's record keeps an account of what it put there: the tracked quantities of section 15 (`away`, `gain`, and the average of each entry), and, for the entry toward the pruning node, `put` and `settle_base`. `put` is the sum of everything this seat has added to that entry in that scope. Each part of a change enters the account of the scope it went to, by the rules of section 15. Settling is done account by account and reads `put` where section 15 reads `prune_weight`. A pull lowers `put` and `settle_base` alike. While no other seat has written to a record, the `put` of the seat that made it is the entry itself.
 - **A fade call** is made account by account. Steps 3 to 7 of section 15 are applied to each account the calling seat has for the element, and what each step takes is taken from the record of that account's scope. Each scope gets back exactly what this seat's attention put there during the window. Nothing another seat put there is touched.
+- A fade call writes only where the calling session may write: the accounts of the scopes that are its sharers of the element now (section 31.8). An account for a scope the session holds `read`, or for a scope that no longer sees the element, is left as it is, with its record. Another session of the same seat that holds that scope `weights` or `full` can still take back what the seat put there.
 - `resolved`, `superseded` and `pruned` belong to the element: a commitment resolved in one view is resolved in all.
 - An idle pass has the view of the session that begins it. `mem idle run` and stage D have no view.
+- That view is the pass's and nobody else's. A command of the pass (`idle next`, `idle keep`, `idle end`, the report of its attention, an answer in a review) is read in it whoever sends it. Any other command of another session, given while the pass is open, is read in that session's own view.
+- What a review credits and what a nudge adds are shared and settled account by account, as any other change of the seat is.
+- Every command of a pass keeps the seat of the pass (section 31.10).
 - A regret (section 16) moves `H` as before. The seat's own part of the entry to the pruning node is set so that the effective `prune_weight` in that view is `F_WORK × H`.
 - An element's text is written where the element lives. A session changes no record of a scope it does not load, none of a scope that does not see the element, and nothing in a scope it holds `read`.
 
@@ -1932,6 +2089,8 @@ If the administrator then fades E, its two accounts give back 0.28 to `role/desk
 
 - In work or out of work is decided in each view from its effective `prune_weight`. It is reversible and deletes nothing.
 - Stage D reads, for each element, the least effective `prune_weight` among the views seated in the element's own scope and in every scope that has a record for it. The last three rows of section 16, and `checked_weight`, read that value. An element loses nothing while any view holds it below the line: rarity in one place is no ground to forget.
+- Only a view that sees the element counts. A record left behind in a scope the element was moved out of (section 31.3) takes no part: no session reads it.
+- For an element that shadows another, each view's value includes that of the element it shadows, as the view itself reads it (section 31.5).
 - The neighbours of an element, for `uq`, are counted among the elements visible wherever the element is: those whose scope is in the closure of its own.
 - A trace is called and offered as a slow return in any view that sees it.
 
@@ -1943,14 +2102,14 @@ If the administrator then fades E, its two accounts give back 0.28 to `role/desk
 | `revise` | `scope` |
 | `look`, `list`, `search` | `all` |
 | `scope`, for the model and the user | With no argument: the stack, the seat, the mode each loaded scope is held in, and the scopes of the store with their parents, `mode` and `about`. `use` with names: the session's stack from its next prompt. The model names no mode: each scope takes the mode the project's stack gives it, or else its own. The model is told to change its stack only when the user says to |
-| `scope`, for the user | `add` with a name, `about`, parents and a mode; `about` with a name and a new line; `mode` with a name and a mode; `default` with entries: the project's default stack. An entry may carry a mode wherever the user gives one |
-| `store`, for the model and the user | With no argument: which store the project uses. For the user: `use` with a name or a path, `shared`, and `join` (section 31.2). The model is told to change it only when the user says to |
-| The project's configuration | `stack`, `write_scope`, `stack_by_agent` |
-| The environment | `MEM_SCOPES` |
+| `scope`, for the user | `add` with a name, `about`, parents and a mode; `about` with a name and a new line; `mode` with a name and a mode; `default` with entries: the project's default stack; `write` with a name: the project's write scope; `agent` with an agent's name and entries: the stack that agent adds. An entry may carry a mode wherever the user gives one, except the write scope, which takes none. An entry that cannot be read (a mode that is none of the three, a name no scope could have) is refused when it is set. These are forms of the command line only: the model's tool has `show` and `use`, and refuses the others, the arguments only they take, and a name written with a mode |
+| `store`, for the model and the user | With no argument: which store the project uses. `common` and `project` (section 31.2), which the model is told to use only when the user says to. For the user alone, at the command line: `use` with a name or a path, `shared`, and `join`, with `own` or `common` where the store is named (section 31.2). The model's tool refuses these three and says they are the user's to change |
+| The project's configuration | `store`, `scope`, `stack`, `write_scope`, `stack_by_agent` |
+| The environment | `MEM_SCOPES`; `MEM_AGENT`, the agent's name where the harness reports none (the hook input's `agent_type` comes first) |
 | Errors | `unknown_scope`, `out_of_scope`, `scope_mode` |
-| Records (section 21) | The session record keeps the stack and the seat. Every occasion, command and exposure record keeps the seat it was made in |
+| Records (section 21) | The session record keeps the stack and the seat. Every occasion, command and exposure record keeps the seat it was made in, the mark a pass leaves in the turn it was begun in included. A command record keeps the elements it ended without naming them (section 32.4) |
 | Export and import | Scopes, and one line per record of an element in a scope |
-| `stats` | The counts of section 30.3 for each scope |
+| `stats` | `by_scope`: for each scope, the counts of section 30.3 of the elements that live in it: how many, how many are not pruned, by kind, by state and by form, flagged and marked. Whether an element is leased or standing is counted as the seat of its own scope keeps it. It is flagged or marked where any seat has it so; the same holds for the store's own two counts |
 
 **Migration.** The schema version rises by one. The scope `root` is made. Every element takes `scope = root`. Each element's row, averages and view fields become its record in the root, and the store-wide `s_mean`, `s_count`, rating window and rating counts become those of the view seated in the root. A session with no stack sits in the root. A store in which no other scope is ever made behaves, bit for bit, as it did.
 
@@ -2020,11 +2179,25 @@ If the administrator then fades E, its two accounts give back 0.28 to `role/desk
 - A view's `s_mean` starts at 0, so a new seat charges nothing until it has measured something.
 - Each loaded scope adds one read for each element compared, and each change writes one record for each sharer. The cost at the large-store target has not been measured.
 
+### 31.13 Settled in the building
+
+- `global` and a project's scope are made the first time they are named. The root has a stored row only once it is given an `about` or a mode.
+- Which element shadows which is kept store-wide, under the key `scopes.shadows`.
+- Moving an element changes its `scope` and nothing it has earned (section 31.3).
+- The root seat's `t_mean` and its count are in the store-wide row; every other seat's are with its `s_mean`.
+- The pair set is the store's. A pair across scopes (section 32.5) is drawn until a live element of the meeting scope has the seen one among its sources.
+- `why` on an element outside the view says that it is outside it and names its scope; it refuses nothing.
+- With `MEM_HOME` set, the stack is what `MEM_SCOPES` names and nothing else: one store named outright has no project.
+- A session met for the first time sits where the client's stack says. A turn that a command opens for a session already known keeps that session's seat.
+- `mem store project`, for a project that used the common store of section 30.4 before it was joined, goes back to the project's own store from section 30.4 if it has one, and otherwise to the shared store.
+- A project that used the common store and also has a store of its own that was never joined uses the shared store once the common store is joined. Its own store is then named by `mem store` as not joined, and `mem store join` brings it.
+- The request that brings a store carries the store's name as `from`. With no file it only asks whether that store was joined. `join-end` opens a store that was closed for its join.
+
 **Not in this version.** Removing or renaming a scope. A second store attached beside the first. Coordinates learned for scopes. Moving to a shared scope what several seats hold alike in their own records. A seat for a sub-agent. Modes granted by identity. Moving an element's text between scopes without a command that says so.
 
 ## 32. Growing from experience
 
-**Status: proposed** (section 31).
+**Status: built** (section 31).
 
 The memory has held what the model chose to write down. An active mind also goes back over what happened to it, most of all over what cost it effort or went badly, and keeps the lesson. This section brings the stretches of work most worth a second look back to the model in the idle pass, and gives what it writes from them a start that comes from the effort the work itself took. The program still holds no model (section 17): it chooses what to bring back by plain code from what it has already measured, and the model decides what, if anything, the lesson is.
 
@@ -2037,12 +2210,13 @@ An **episode** is a closed turn that carries at least one mark. A mark is a fact
 | `effort` | The turn was measured and its total thinking was above `t_mean`, the running mean of the total thinking of the measured turns of its seat as it stood before this turn. The ratio is kept |
 | `rated` | Its round closed with a rating of better or worse. The rating and `e` are kept |
 | `cut_in` | The turn was closed by the opening of the session's next turn on a new input, not by the model stopping and not by a `T_CALLS` cut: the user spoke before the model had finished |
-| `failed_then_done` | An action of the turn was reported as failed, and a later action of the same tool in the same round was not. `acted` carries `failed` where the harness reports it |
+| `failed_then_done` | An action of the turn was reported as failed, and a later action of the same tool in the same round was not. `acted` carries `failed` where the harness reports it: the packaged harness reports a failed tool call by its own event, and the hook passes it on. Where the later action is in a later turn of the round, the turn that failed takes the mark when the later one closes |
 | `faded` | A fade call was made in the turn |
 
 - `t_mean` and its count are kept by seat, beside `s_mean`.
 - A mark changes no weight. It can only lead to a review, as time does (section 17).
 - A turn keeps two more fields: `reviewed`, the pass that showed it, and `spent` (section 32.3).
+- `stats` gives the episodes: how many turns carry a mark, how many of those are not yet reviewed, how many are spent, and the count of each mark.
 
 ### 32.2 Stage E of the idle pass
 
@@ -2056,11 +2230,20 @@ Stage E comes after stage B and takes up to 1/4 of the places left, rounded down
 6. Rated better, the larger `e` first.
 7. The later turn.
 
+A place of the pass that has nothing left to show, because its element was merged away, pruned or resolved since the pass began, is passed by and takes no review number: the reviews of a pass are numbered as they are shown, so that the steps after each `mem idle next` belong to the review it printed.
+
 `mem idle next` prints an episode in a `review` frame from the turn's record: its input text; its actions in order, each cut to `LINE_MAX` characters; every element that had an occasion in it, with the response given and its share; its marks; and the rating of its round. Each element printed gets an occasion of source `idle`, as in any review.
 
-In the review the model may write elements, revise elements that were in the episode, or do neither. `write` takes the turn among its `sources[]` (written `t` and the turn number). An episode shown is reviewed, whatever was done with it.
+In the review the model may write elements, revise elements that were in the episode, or do neither. `write` takes the turn among its `sources[]` (written `t` and the turn number). An episode shown is reviewed, whatever was done with it. A turn given as a source outside the review of that turn is kept as where the element came from and starts nothing; a turn that is no closed turn of the store is refused as an unknown id.
 
-Who runs the pass is as section 17 says. The package carries a command for the packaged harness that runs it headless with the memory's tools; it is not set as `idle_command` until the user sets it, because it spends the user's own model use at the end of each session.
+Who runs the pass is as section 17 says. The package carries a command for the packaged harness that runs it headless with the memory's tools: `mem idle drive`. It is not set as `idle_command` until the user sets it, because it spends the user's own model use at the end of each session.
+
+- `mem idle drive` asks the store whether a pass can start (`mem idle due`, which changes nothing). Where none can, it says why and runs no model.
+- Otherwise it runs the harness and waits for it: the packaged one, headless and allowed the memory's tools and no others, or the program and arguments given after `--`. The prompt, which asks for the pass and nothing else, is added as the last argument. The packaged command is `claude --allowedTools mcp__plugin_mem_mem -p`: the option that names the tools takes every word after it that is no option, so it does not come last.
+- A pass the harness left open is ended when the harness exits, so that the next one can start.
+- The harness is run with `MEM_IDLE_DRIVER` set. The hook for the end of a session in which it is set starts no `idle_command`: a driven pass drives no pass. Nor does it make a pass without reviews in its place: `idle run` is for a store with no `idle_command`, and a pass that was due and not made stays due. `mem idle drive` itself does nothing where it is set.
+- An `idle_command` is started once at the end of a session, whether or not the store process answered within the hook's deadline: the command waits for the store itself, so a busy machine does not cost the memory its pass.
+- An `idle_command` is run in the folder of the session that ended, so that a command of the memory's in it finds the same store and the same scopes. One whose first word is `mem` is run by the program itself, whatever the search path holds, with `"…"` keeping an argument together; any other is given to the system's shell as it is written, quotes and all, so that a quoted path with a space in it stays one word. `MEM_ENDED_SESSION` names the session that ended.
 
 ### 32.3 What a lesson starts with
 
@@ -2079,12 +2262,17 @@ A lesson therefore begins tied to the circumstances it was learned in, by the am
 
 ### 32.4 Merging
 
-`mem merge KEEP DROP`, with any field of `revise`, for the model and the user.
+`mem merge KEEP DROP`, with any field of `revise` but `scope`, for the model and the user.
 
 - Both are visible, of the same kind, and `KEEP` is visible wherever `DROP` is: the scope of `KEEP` is in the closure of the scope of `DROP`. The session holds the scopes of both `full`. The records of `DROP` in other scopes are moved as part of the change to the element.
-- `KEEP` is revised with the fields given. `DROP` becomes `superseded`, with `merged_into` naming `KEEP`. An id of `DROP` given in any later command is taken as `KEEP`.
+- The merge is made first and `KEEP` is then revised with the fields given, as one change: where the revision is refused, for a field that cannot stand or for a source nothing has, nothing is merged. A merge moves no element: `scope` is refused, and an element is moved by a revision of its own. `DROP` becomes `superseded`, with `merged_into` naming `KEEP`. An id of `DROP` given in any later command is taken as `KEEP`, through as many merges as lie between, up to 32. `list` no longer shows `DROP`. An element is not merged into itself, and one already merged away is not merged again.
 - In each scope that has a record for `DROP`: every entry to a trigger, a situation or another element is added to the same entry of `KEEP`'s record there; strength is added to strength; the entry toward the pruning node becomes the lesser of the two. Entries of either to the other are dropped. The accounts and view fields kept for `DROP` are dropped with it.
 - A weight another element holds to `DROP` counts from then on as a weight to `KEEP`.
+- An occasion that stood open for `DROP` in the turn or the pass of the merge is released: no answer could reach it, since its id is `KEEP`'s from then on. The close of that turn charges `DROP` nothing and counts nothing against it.
+- What is earned after the merge goes to `KEEP`. Where `DROP` is in the context of a turn, `KEEP` takes its place there, with the larger presence where both are in it. Attention measured on `DROP` in a round that the merge falls in is counted for `KEEP` at that round's close. No entry is made from or to a node merged away, and no record is kept for it again.
+- The merge names `KEEP` and ends `DROP`. `DROP` was live until the step of the merge (section 11), so what a step before it measured on `DROP` stands, whether or not any command named `DROP`. Where the merge was no command of a turn `DROP` has an occasion in (it was made in a pass begun from that turn, or by another session), `DROP` was live in every step that turn has.
+- In a review, the step that makes the merge operates on `DROP` where `DROP` is under review, as it does on `KEEP` where `KEEP` is. What the pass measured on `DROP` is credited to `KEEP` at the end of the pass, by the table of section 17, whether or not `KEEP` is under review. An element credited so that was not under review is not nudged, kept or reset by that review.
+- Where `KEEP` has no entry toward the pruning node in a scope, the lesser of the two is read against 0, as any entry that is not there is read.
 - The merge is an action. The attention of the step that makes it is attributed to `KEEP`.
 
 ### 32.5 The same lesson in two scopes
@@ -2104,7 +2292,9 @@ Two elements in scopes that do not see each other may say the same thing. Each w
 | 5.8 | A turn keeps its marks, `reviewed` and `spent`. `t_mean` and its count are kept by seat |
 | 17 | Stage E, between B and C |
 | 23, rule 3 | Two more ways a relationship vector changes: a merge, and the start of a lesson. Both follow from attention that was measured |
-| 30.3 | `merge`. `acted` takes `failed`. `write` takes a turn as a source |
+| 30.3 | `merge`. `acted` takes `failed`. `write` takes a turn as a source. `idle` takes `due` and, at the command line, `drive` |
+| 30.5 | A sixth hook, `post-tool-failure`. The end of a session starts `idle_command` once, deadline or not, and nothing where the session was a driven pass. A hook that is silent for a project whose file cannot be read says so in its log |
+| 30.6 | Six hooks are registered. The tool server lists sixteen tools |
 
 **Added to section 23.**
 
@@ -2121,7 +2311,7 @@ Two elements in scopes that do not see each other may say the same thing. Each w
 
 ## 33. Seeing what the memory does
 
-**Status: proposed** (section 31).
+**Status: built** (section 31), except section 33.3, which is a list of what is still to be shown.
 
 ### 33.1 Why an element was offered, or was not
 
@@ -2130,7 +2320,7 @@ Two elements in scopes that do not see each other may say the same thing. Each w
 - **Where it stands in this view:** its scope; in work or out of it, with the effective `prune_weight` and the line; a rest, a lease or a shadow in force; whether it is visible at all.
 - **The call:** the ring and the way; whether one of its own triggers fired; and each term of `rel`: the node, its presence, the effective weight, and under it the amount each scope's record gave, with what each sibling lent and that sibling's presence. Then `near` and `c`.
 - **Its place:** where it stood in its ring, and the first key of section 9.2 on which it came behind the element before it.
-- **If it was not offered:** the first condition of section 9.1 that failed, or that the allowance ended before it, or that a ring nearer than its own had something to offer.
+- **If it was not offered:** the first condition of section 9.1 that failed, or that the allowance ended before it, or that a ring nearer than its own had something to offer, or that its ring does not open during work because it lies beyond `RING_MAX`.
 
 For a past turn the ring, the way, `c`, `rel`, `near` and the context come from the occasion record. The split by scope is read as the records stand now, and the frame says so.
 
@@ -2142,6 +2332,7 @@ Nothing is learned in a turn that is unmeasured (section 11), and a turn can be 
 
 - `stats` gives, for each seat and over its last `HEALTH_WIN` closed turns: how many were measured, and by which method; how many were unmeasured; and how many were measured, offered at least one element, and credited none.
 - `health` adds a warning line, and does not fail, when more than `UNMEASURED_WARN` of those turns were unmeasured, or when every measured turn that offered something credited nothing. The line names the seat and says that attention is not reaching the memory there.
+- `stats` also gives, for each seat and over the rounds of those turns, the counts of section 14.1: answers shown to look back at, answers changed, answers left standing, and judgments that took no measured thought. `health` adds a warning line when answers were judged and every judgment took no measured thought: the look back is then being answered by reflex too.
 - The methods are those of section 11. With `attention_method: auto` a harness that records no thinking is measured by `step_tokens`, and `stats` shows which method each seat's rounds used.
 
 | Name | Default | Valid | What it decides |

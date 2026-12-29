@@ -18,10 +18,11 @@
 //! rule 20). Nothing is blocked, delayed or denied here.
 
 use crate::Env;
-use crate::calling::{Call, PointView, call_strength, compute_calls, ring2_calls};
+use crate::calling::{Call, PointView, compute_calls, ring2_calls};
 use crate::context::{PointMeaning, make_present, presence_of, update_situations};
 use crate::frames::{
-    FrameKind, LineForm, LineOf, allowance, element_line, frame, lines_that_fit, pending_note,
+    ANSWER_DIRECTIVE, FrameKind, LineForm, LineOf, allowance, element_line, frame, lines_that_fit,
+    pending_note,
 };
 use crate::records::{Origin, write_exposure};
 use crate::rows::{self, attended_or_created, in_work};
@@ -58,13 +59,7 @@ pub struct Placed {
 impl Placed {
     /// The strength `c` of this showing (section 8).
     pub fn c(&self, config: &Config) -> f64 {
-        call_strength(
-            config,
-            self.kind,
-            self.ring,
-            self.call.full(),
-            self.call.near,
-        )
+        self.call.strength(config, self.kind, self.ring)
     }
 
     /// Whether it is a commitment whose time trigger fired in this turn
@@ -179,33 +174,73 @@ fn kind_rank(kind: ElementKind) -> u8 {
 /// 3. An element never shown.
 /// 4. A commitment whose time trigger fired in this turn.
 /// 5. The larger `rel`.
-/// 6. By kind: commitments, then procedures and cautions, then facts.
-/// 7. The nearer in meaning.
-/// 8. The lower `prune_weight`, a value below 0 counting as 0.
-/// 9. The more recently attended.
-/// 10. The older, then the lower id.
+/// 6. The scope that comes first in precedence (section 31.5): narrower
+///    wins only between elements that have earned the same in this
+///    context.
+/// 7. By kind: commitments, then procedures and cautions, then facts.
+/// 8. The nearer in meaning.
+/// 9. The lower `prune_weight`, a value below 0 counting as 0.
+/// 10. The more recently attended.
+/// 11. The older, then the lower id.
 ///
-/// Strength is never used. Keys 5 and 7 are compared one after the other
+/// Strength is never used. Keys 5 and 8 are compared one after the other
 /// and never added (section 23, rule 9).
 pub fn order_in_ring(a: &Placed, b: &Placed) -> Ordering {
+    order_keys(a, b)
+        .into_iter()
+        .fold(Ordering::Equal, |so_far, (_, key)| so_far.then(key))
+}
+
+/// The keys of [`order_in_ring`], each with what it compares, in order.
+fn order_keys(a: &Placed, b: &Placed) -> [(&'static str, Ordering); 12] {
     let (x, y) = (&a.call.node, &b.call.node);
-    a.slow
-        .cmp(&b.slow)
-        .then(y.insistent.cmp(&x.insistent))
-        .then(x.last_shown.is_some().cmp(&y.last_shown.is_some()))
-        .then(b.time_fired().cmp(&a.time_fired()))
-        .then(b.call.order_rel().total_cmp(&a.call.order_rel()))
-        .then(kind_rank(x.kind).cmp(&kind_rank(y.kind)))
-        .then(b.call.near.total_cmp(&a.call.near))
-        .then(
+    [
+        ("it is a slow return", a.slow.cmp(&b.slow)),
+        ("it is not insistent", y.insistent.cmp(&x.insistent)),
+        (
+            "it has been shown before",
+            x.last_shown.is_some().cmp(&y.last_shown.is_some()),
+        ),
+        (
+            "no time trigger of its own fired in this turn",
+            b.time_fired().cmp(&a.time_fired()),
+        ),
+        (
+            "its rel is smaller",
+            b.call.order_rel().total_cmp(&a.call.order_rel()),
+        ),
+        (
+            "its scope comes later in precedence",
+            a.call.scope_rank.cmp(&b.call.scope_rank),
+        ),
+        ("its kind", kind_rank(x.kind).cmp(&kind_rank(y.kind))),
+        (
+            "it is less near in meaning",
+            b.call.near.total_cmp(&a.call.near),
+        ),
+        (
+            "its prune_weight is higher",
             a.call
                 .prune_weight
                 .max(0.0)
                 .total_cmp(&b.call.prune_weight.max(0.0)),
-        )
-        .then(attended_or_created(y).cmp(&attended_or_created(x)))
-        .then(x.created.cmp(&y.created))
-        .then(x.node.cmp(&y.node))
+        ),
+        (
+            "it was attended longer ago",
+            attended_or_created(y).cmp(&attended_or_created(x)),
+        ),
+        ("it is newer", x.created.cmp(&y.created)),
+        ("its id is higher", x.node.cmp(&y.node)),
+    ]
+}
+
+/// Why `behind` comes after `ahead` in a ring: what the first key that
+/// differs between them compares (section 33.1).
+pub fn behind_because(behind: &Placed, ahead: &Placed) -> &'static str {
+    order_keys(behind, ahead)
+        .into_iter()
+        .find(|(_, key)| *key != Ordering::Equal)
+        .map_or("nothing sets them apart", |(what, _)| what)
 }
 
 /// The line of an element in an offered or pending list.
@@ -374,7 +409,7 @@ fn pending_entries(pending: &[Placed]) -> Vec<PendingEntry> {
 }
 
 /// What the turn holds besides the calls, read from the store.
-fn scene_of<'a>(
+pub(crate) fn scene_of<'a>(
     txn: &dyn Txn,
     turn: &'a TurnRow,
     session: &SessionRow,
@@ -594,6 +629,7 @@ pub fn make_point(
         txn.put_element_node(&node)?;
         let id = OccasionId(ids.take(IdKind::Occasion)?);
         txn.put_occasion(&OccasionRecord {
+            seat: rows::seat(txn),
             id,
             element: node.current,
             node: node.node,
@@ -635,6 +671,11 @@ pub fn make_point(
         }
     }
 
+    // The program's own line on how to answer stands first wherever there
+    // is an element to answer (section 9.3).
+    if !lines.is_empty() {
+        lines.insert(0, ANSWER_DIRECTIVE.to_owned());
+    }
     outcome.pending = pending_entries(&selection.pending);
     if !outcome.pending.is_empty() {
         lines.push(pending_note(outcome.pending.len()));

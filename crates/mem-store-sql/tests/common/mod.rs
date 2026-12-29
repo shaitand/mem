@@ -48,10 +48,14 @@ impl Drop for TempDir {
     }
 }
 
-/// The options the tests open a store with, but for the sync setting.
+/// The options the tests open a store with, but for the sync setting. A
+/// writer is given a long wait for its turn: on a machine busy with other
+/// work a writer that is only standing in line must not count as one that
+/// lost, and no test here is about the length of the wait.
 pub fn options(sync: StoreSyncSetting) -> SqlOptions {
     SqlOptions {
         sync,
+        writer_wait: std::time::Duration::from_secs(120),
         ..SqlOptions::default()
     }
 }
@@ -110,8 +114,11 @@ pub fn run_until_committed(
 ) -> u32 {
     let mut again = 0;
     loop {
-        let mut txn = store.begin().expect("begin");
-        let done = operation(txn.as_mut()).and_then(|()| txn.commit());
+        // A writer whose wait for its turn ran out has lost a conflict
+        // like any other: nothing of its was acknowledged.
+        let done = store
+            .begin()
+            .and_then(|mut txn| operation(txn.as_mut()).and_then(|()| txn.commit()));
         match done {
             Ok(()) => return again,
             Err(StoreError::Conflict) => {

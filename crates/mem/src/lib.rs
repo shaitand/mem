@@ -7,9 +7,12 @@
 
 pub mod cli;
 pub mod client;
+pub mod drive;
 pub mod files;
 pub mod home;
 pub mod hook;
+pub mod join;
+pub mod journal;
 pub mod mcp;
 pub mod pipe;
 pub mod serve;

@@ -22,6 +22,7 @@ use crate::attribution::{attribute_pass, attribute_turn, note_pass_fade};
 use crate::averages::{entry_or_zero, settle_in_place, window};
 use crate::records::open_fetched;
 use crate::rows;
+use crate::shared;
 use crate::transaction::{IdPool, bump_seq};
 use mem_types::{
     ContextEntry, ElementNode, ErrorCode, ExposureDetail, ExposureId, ExposureRecord, FadeRecord,
@@ -50,6 +51,45 @@ fn undo_window(
     now: RoundNo,
     f: &[ContextEntry],
 ) -> MemResult<(f64, f64, Vec<FadeTaken>)> {
+    let config = env.config;
+    let (prune_added, strength_taken, entries_taken, gain_passed) = match shared::books(txn, node) {
+        // Account by account: each scope gets back what this seat put
+        // there during the window, and nothing more (section 31.6).
+        Some(books) => {
+            let undone = books.undo_window(txn, f, config.x)?;
+            (
+                undone.prune_added,
+                undone.strength_taken,
+                undone.entries_taken,
+                undone.gain_passed,
+            )
+        }
+        None => undo_in_root(txn, env, node, f)?,
+    };
+    // 8. Recency.
+    node.insistent = false;
+    match node.before_window.take() {
+        Some(before) if !gain_passed => {
+            // The window still held everything since it was taken.
+            node.last_attended = before.last_attended;
+            node.recent_from = before.recent_from;
+            node.unseen = before.unseen;
+        }
+        _ => {
+            let not_recent = RoundNo(now.get().saturating_sub(config.recent.saturating_add(1)));
+            node.recent_from = node.recent_from.min(not_recent);
+        }
+    }
+    Ok((prune_added, strength_taken, entries_taken))
+}
+
+/// Steps 3 to 7 on the row of section 5.3, as the root seat keeps it.
+fn undo_in_root(
+    txn: &mut dyn Txn,
+    env: &Env<'_>,
+    node: &mut ElementNode,
+    f: &[ContextEntry],
+) -> MemResult<(f64, f64, Vec<FadeTaken>, bool)> {
     let config = env.config;
     // 3. Settle.
     let mut prune = entry_or_zero(txn, node.node, PRUNING_NODE)?;
@@ -87,20 +127,7 @@ fn undo_window(
     txn.put_weight(&prune)?;
     txn.put_weight(&strength)?;
     node.settle_base = prune.weight;
-    // 8. Recency.
-    node.insistent = false;
-    match node.before_window.take() {
-        Some(before) if !gain_passed => {
-            // The window still held everything since it was taken.
-            node.last_attended = before.last_attended;
-            node.recent_from = before.recent_from;
-        }
-        _ => {
-            let not_recent = RoundNo(now.get().saturating_sub(config.recent.saturating_add(1)));
-            node.recent_from = node.recent_from.min(not_recent);
-        }
-    }
-    Ok((prune_added, strength_taken, entries_taken))
+    Ok((prune_added, strength_taken, entries_taken, gain_passed))
 }
 
 /// The live element a fade call names, or the refusal.
@@ -141,6 +168,8 @@ pub fn fade_in_turn(
         .copied()
         .collect();
     let (prune_added, strength_taken, entries_taken) = undo_window(txn, env, &mut row, now, &f)?;
+    // Faded: the run of `not_applicable` answers that led here is done.
+    row.na_run = 0;
     txn.put_element_node(&row)?;
     let record = FadeRecord {
         node,
@@ -154,6 +183,7 @@ pub fn fade_in_turn(
     };
     let exposure = ExposureId(ids.take(IdKind::Exposure)?);
     txn.put_exposure(&ExposureRecord {
+        seat: rows::seat(txn),
         id: exposure,
         session: Some(turn.session.clone()),
         turn: Some(turn.number),
@@ -234,13 +264,24 @@ pub fn complete_at_close(txn: &mut dyn Txn, env: &Env<'_>, turn: &mut TurnRow) -
                 kind: NodeKind::Element,
                 presence: 1.0,
             });
-            let Some(mut entry) = txn.weight(fade.node, occasion.node)? else {
-                continue;
+            let amount = match shared::books_of(txn, fade.node)? {
+                Some(books) => {
+                    let Some(amount) = books.undo_entry(txn, occasion.node)? else {
+                        continue;
+                    };
+                    amount
+                }
+                None => {
+                    let Some(mut entry) = txn.weight(fade.node, occasion.node)? else {
+                        continue;
+                    };
+                    let amount = window(&entry.average).min(entry.weight.max(0.0));
+                    entry.weight -= amount;
+                    entry.average = MovingAverage::default();
+                    txn.put_weight(&entry)?;
+                    amount
+                }
             };
-            let amount = window(&entry.average).min(entry.weight.max(0.0));
-            entry.weight -= amount;
-            entry.average = MovingAverage::default();
-            txn.put_weight(&entry)?;
             fade.entries_taken.push(FadeTaken {
                 target: occasion.node,
                 amount,
@@ -287,6 +328,7 @@ pub fn fade_in_pass(
     f.sort_by_key(|entry| entry.node);
     f.dedup_by_key(|entry| entry.node);
     let (prune_added, strength_taken, entries_taken) = undo_window(txn, env, &mut row, now, &f)?;
+    row.na_run = 0;
     txn.put_element_node(&row)?;
     let record = FadeRecord {
         node,
@@ -300,6 +342,7 @@ pub fn fade_in_pass(
     };
     let exposure = ExposureId(ids.take(IdKind::Exposure)?);
     txn.put_exposure(&ExposureRecord {
+        seat: rows::seat(txn),
         id: exposure,
         session: pass.session.clone(),
         turn: None,

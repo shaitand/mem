@@ -1142,7 +1142,7 @@ fn r17_only_a_flag_leads_to_a_nudge_and_a_pair_attended_together_gains_weights_t
         .unwrap();
     let before = wide(&world);
     let outcome = world
-        .run(|txn, ids| idle::end(txn, &env, ids, &call(reply + 1)))
+        .run(|txn, ids| idle::end(txn, &env, ids, &call(reply + 1), &BTreeMap::new()))
         .unwrap();
     // Flagged, reviewed, not attended: one nudge, and the flag is cleared.
     assert_eq!(outcome.nudged.len(), 1);

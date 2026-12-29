@@ -14,19 +14,23 @@
 
 use crate::Env;
 use crate::attribution::{OP_IDLE_BEGIN, OP_IDLE_END, OP_IDLE_NEXT, attribute_pass, counts};
-use crate::averages::{enter, entry_or_zero, settle};
+use crate::averages::{enter, entry_or_zero};
+use crate::context::PointMeaning;
+use crate::episodes;
 use crate::frames::{FrameKind, frame, one_line};
 use crate::pruning::{StageD, all_element_nodes, stage_d};
 use crate::rows;
+use crate::scopes::Scopes;
+use crate::shared;
 use crate::transaction::{IdPool, bump_seq};
 use crate::turn_close::{charge, mark_attended};
 use mem_types::{
     CommandId, CommandRecord, ElementKind, ElementNode, ElementState, ErrorCode, IdKind, IdleStage,
     MemError, MemResult, NodeId, OccasionId, OccasionRecord, OccasionSource, PRUNING_NODE, PassId,
-    PassPlace, PassRow, ReviewRecord, RoundNo, SessionId, Showing, ShowingKind, StoreWide,
-    TriggerSpec, Txn,
+    PassPlace, PassRow, ReviewRecord, RoundNo, SessionId, Showing, ShowingKind, Source, StoreWide,
+    TriggerSpec, TurnNo, TurnRow, Txn,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn not_due(message: &str) -> MemError {
     MemError::refused(ErrorCode::NotDue, message)
@@ -36,9 +40,11 @@ fn no_pass() -> MemError {
     MemError::refused(ErrorCode::NoPass, "no idle pass is open")
 }
 
-/// Why a pass cannot start now, if it cannot (section 20.3, step 1): a turn
-/// is open in another session, a pass is open, or fewer than `IDLE_EVERY`
-/// rounds have closed since the last pass.
+/// Why a pass cannot start now, if it cannot (section 20.3, step 1): a pass
+/// is open, fewer than `IDLE_EVERY` rounds have closed since the last
+/// pass, or a turn is open in another session of the seat the pass would
+/// have. What is idle is the seat: the sessions of other seats are other
+/// minds at work, and a pass does not wait for them.
 pub fn why_not_due(
     txn: &dyn Txn,
     env: &Env<'_>,
@@ -51,12 +57,13 @@ pub fn why_not_due(
     if wide.rounds_closed.saturating_sub(wide.last_idle) < env.config.idle_every {
         return Ok(Some("too few rounds have closed since the last pass"));
     }
+    let seat = rows::seat(txn);
     if txn
         .open_turns()?
         .iter()
-        .any(|turn| Some(&turn.session) != calling)
+        .any(|turn| turn.seat == seat && Some(&turn.session) != calling)
     {
-        return Ok(Some("a turn is open in another session"));
+        return Ok(Some("a turn is open in another session of this seat"));
     }
     Ok(None)
 }
@@ -127,6 +134,7 @@ pub fn select(txn: &dyn Txn, env: &Env<'_>, wide: &StoreWide) -> MemResult<Vec<P
         places.push(PassPlace {
             stage: IdleStage::A,
             nodes: vec![node],
+            ..PassPlace::default()
         });
     }
 
@@ -142,6 +150,21 @@ pub fn select(txn: &dyn Txn, env: &Env<'_>, wide: &StoreWide) -> MemResult<Vec<P
         places.push(PassPlace {
             stage: IdleStage::B,
             nodes: vec![node],
+            ..PassPlace::default()
+        });
+    }
+
+    // Stage E: the episodes of this seat that no pass has reviewed, in
+    // the order of section 32.2. Up to 1/4 of what is left.
+    let left = budget.saturating_sub(places.len());
+    for turn in episodes::unreviewed(txn, rows::seat(txn))?
+        .into_iter()
+        .take(left / 4)
+    {
+        places.push(PassPlace {
+            stage: IdleStage::E,
+            turn: Some(turn.number),
+            ..PassPlace::default()
         });
     }
 
@@ -150,13 +173,29 @@ pub fn select(txn: &dyn Txn, env: &Env<'_>, wide: &StoreWide) -> MemResult<Vec<P
     let left = budget.saturating_sub(places.len());
     let live_ids: BTreeSet<NodeId> = live.iter().map(|node| node.node).collect();
     let mut pairs = Vec::new();
+    let mut unseen_of: BTreeMap<(NodeId, NodeId), NodeId> = BTreeMap::new();
     for pair in txn.pairs()? {
-        if !live_ids.contains(&pair.a) || !live_ids.contains(&pair.b) {
-            continue;
-        }
-        // Neither row has an entry to the other: never in hand together.
-        if txn.weight(pair.a, pair.b)?.is_some() || txn.weight(pair.b, pair.a)?.is_some() {
-            continue;
+        match (live_ids.contains(&pair.a), live_ids.contains(&pair.b)) {
+            (true, true) => {
+                // Neither row has an entry to the other: never in hand
+                // together.
+                if txn.weight(pair.a, pair.b)?.is_some() || txn.weight(pair.b, pair.a)?.is_some() {
+                    continue;
+                }
+            }
+            (false, false) => continue,
+            (a_seen, _) => {
+                // One of the two is outside this view (section 32.5).
+                let (seen, unseen) = if a_seen {
+                    (pair.a, pair.b)
+                } else {
+                    (pair.b, pair.a)
+                };
+                if !pair_of_two_scopes(txn, &live, seen, unseen)? {
+                    continue;
+                }
+                unseen_of.insert((pair.a, pair.b), unseen);
+            }
         }
         pairs.push(pair);
     }
@@ -177,12 +216,27 @@ pub fn select(txn: &dyn Txn, env: &Env<'_>, wide: &StoreWide) -> MemResult<Vec<P
         if taken.contains(&pair.a) || taken.contains(&pair.b) {
             continue;
         }
-        taken.insert(pair.a);
-        taken.insert(pair.b);
-        places.push(PassPlace {
-            stage: IdleStage::Pair,
-            nodes: vec![pair.a, pair.b],
-        });
+        match unseen_of.get(&(pair.a, pair.b)) {
+            Some(unseen) => {
+                let seen = if *unseen == pair.a { pair.b } else { pair.a };
+                taken.insert(seen);
+                places.push(PassPlace {
+                    stage: IdleStage::Pair,
+                    nodes: vec![seen],
+                    unseen: Some(*unseen),
+                    ..PassPlace::default()
+                });
+            }
+            None => {
+                taken.insert(pair.a);
+                taken.insert(pair.b);
+                places.push(PassPlace {
+                    stage: IdleStage::Pair,
+                    nodes: vec![pair.a, pair.b],
+                    ..PassPlace::default()
+                });
+            }
+        }
         pair_places += 1;
     }
 
@@ -210,9 +264,59 @@ pub fn select(txn: &dyn Txn, env: &Env<'_>, wide: &StoreWide) -> MemResult<Vec<P
         places.push(PassPlace {
             stage: IdleStage::C,
             nodes: vec![node],
+            ..PassPlace::default()
         });
     }
     Ok(places)
+}
+
+/// Whether a pair with one element outside the view can be drawn here
+/// (section 32.5): the unseen one is live, the two scopes are apart, the
+/// view loads their meeting scope, and no live element of the meeting
+/// scope has yet been written from the seen one.
+fn pair_of_two_scopes(
+    txn: &dyn Txn,
+    live: &[ElementNode],
+    seen: NodeId,
+    unseen: NodeId,
+) -> MemResult<bool> {
+    let Some(view) = txn.view() else {
+        return Ok(false);
+    };
+    let Some(theirs) = txn
+        .unviewed()
+        .element_node(unseen)?
+        .filter(|node| node.state.is_live())
+    else {
+        return Ok(false);
+    };
+    let Some(ours) = live.iter().find(|node| node.node == seen) else {
+        return Ok(false);
+    };
+    let scopes = Scopes::read(txn)?;
+    if ours.scope == theirs.scope
+        || scopes.is_under(ours.scope, theirs.scope)
+        || scopes.is_under(theirs.scope, ours.scope)
+    {
+        return Ok(false);
+    }
+    let Some(meeting) = scopes.meeting(ours.scope, theirs.scope) else {
+        return Ok(false);
+    };
+    if !view.loads(meeting) {
+        return Ok(false);
+    }
+    for node in live.iter().filter(|node| node.scope == meeting) {
+        let version = rows::current_version(txn, node)?;
+        if version
+            .sources
+            .iter()
+            .any(|source| matches!(source, Source::Element { node } if *node == seen))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Who made a command of a pass, for the command log.
@@ -234,6 +338,22 @@ pub(crate) fn log(
     op: &str,
     names: Vec<NodeId>,
 ) -> MemResult<()> {
+    log_ending(txn, ids, pass, call, op, names, Vec::new())
+}
+
+/// The entry of a command of a pass that ends elements it does not name:
+/// a merge, which operates on the element kept (section 32.4).
+pub(crate) fn log_ending(
+    txn: &mut dyn Txn,
+    ids: &mut IdPool<'_>,
+    pass: PassId,
+    call: &PassCall,
+    op: &str,
+    names: Vec<NodeId>,
+    ended: Vec<NodeId>,
+) -> MemResult<()> {
+    // Every record keeps the seat it was made in (section 31.10).
+    let seat = rows::seat(txn);
     txn.put_command(&CommandRecord {
         id: CommandId(ids.take(IdKind::Command)?),
         session: call.session.clone(),
@@ -242,6 +362,8 @@ pub(crate) fn log(
         call_id: call.call_id.clone(),
         op: op.to_owned(),
         names,
+        ended,
+        seat,
         ..CommandRecord::default()
     })?;
     Ok(())
@@ -263,6 +385,7 @@ pub fn begin(
     let wide = rows::store_wide(txn, env.config)?;
     let id = PassId(ids.take(IdKind::Pass)?);
     let mut pass = PassRow {
+        seat: rows::seat(txn),
         id,
         session: call.session.clone(),
         begun: wide.now(),
@@ -270,6 +393,7 @@ pub fn begin(
         reviews: Vec::new(),
         open: true,
         set_aside_turn: None,
+        lessons: Vec::new(),
     };
     if let Some(session) = &call.session
         && let Some(row) = txn.session(session)?
@@ -287,6 +411,7 @@ pub fn begin(
             reply: call.reply,
             call_id: call.call_id.clone(),
             op: OP_IDLE_BEGIN.to_owned(),
+            seat: rows::seat(txn),
             ..CommandRecord::default()
         })?;
     }
@@ -308,6 +433,10 @@ pub struct ReviewShown {
     pub occasions: Vec<OccasionId>,
     /// The frame of kind `review`.
     pub frame: String,
+    /// In stage E, the turn that is the episode.
+    pub turn: Option<TurnNo>,
+    /// In a pair of two scopes, the element printed from outside the view.
+    pub unseen: Option<NodeId>,
 }
 
 /// The open pass, or the refusal `no_pass`.
@@ -353,11 +482,17 @@ pub fn next(
 ) -> MemResult<Option<ReviewShown>> {
     let mut pass = open_pass(txn)?;
     let wide = rows::store_wide(txn, env.config)?;
-    let reviewed = pass.reviews.len();
     // A place whose elements have all left the live set since the
-    // selection is passed by.
-    let mut at = reviewed;
+    // selection is passed by. It takes no review number: a review's
+    // number is the count of `next` commands that showed one, which is
+    // how a step of the pass is told to its review (section 17).
+    let mut at = pass.reviews.last().map_or(0, |review| {
+        usize::try_from(review.place)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+    });
     let mut place_nodes: Vec<ElementNode> = Vec::new();
+    let mut episode: Option<TurnRow> = None;
     while let Some(place) = pass.selection.get(at) {
         place_nodes.clear();
         for node in &place.nodes {
@@ -367,18 +502,20 @@ pub fn next(
                 place_nodes.push(row);
             }
         }
-        if !place_nodes.is_empty() {
+        // An episode is shown whatever became of its elements, unless
+        // another pass has reviewed it since the selection.
+        if place.stage == IdleStage::E {
+            episode = match place.turn {
+                Some(number) => txn.turn(number)?.filter(|turn| turn.reviewed.is_none()),
+                None => None,
+            };
+        }
+        if !place_nodes.is_empty() || episode.is_some() {
             break;
         }
         at += 1;
-        pass.reviews.push(ReviewRecord {
-            number: u32::try_from(pass.reviews.len() + 1).unwrap_or(u32::MAX),
-            place: u32::try_from(at - 1).unwrap_or(u32::MAX),
-            kept: Vec::new(),
-        });
     }
     let Some(place) = pass.selection.get(at).cloned() else {
-        txn.put_pass(&pass)?;
         log(txn, ids, pass.id, call, OP_IDLE_NEXT, Vec::new())?;
         return Ok(None);
     };
@@ -399,8 +536,21 @@ pub fn next(
         ..ReviewShown::default()
     };
     let mut lines: Vec<String> = Vec::new();
+    if let Some(mut turn) = episode {
+        // The episode, from the turn's record; each element that had an
+        // occasion in it gets an occasion of this review. An episode
+        // shown is reviewed, whatever is done with it (section 32.2).
+        let (text, nodes) = episodes::review_lines(txn, env, &turn)?;
+        lines = text;
+        place_nodes = nodes;
+        turn.reviewed = Some(pass.id);
+        txn.put_turn(&turn)?;
+        shown.turn = Some(turn.number);
+    }
     for node in &place_nodes {
-        lines.extend(full_lines(txn, node)?);
+        if place.stage != IdleStage::E {
+            lines.extend(full_lines(txn, node)?);
+        }
         if place.stage == IdleStage::B {
             let mut records = txn.occasions_of_node(node.node)?;
             records.sort_by_key(|o| o.id);
@@ -419,6 +569,7 @@ pub fn next(
         }
         let id = OccasionId(ids.take(IdKind::Occasion)?);
         txn.put_occasion(&OccasionRecord {
+            seat: rows::seat(txn),
             id,
             element: node.current,
             node: node.node,
@@ -437,6 +588,28 @@ pub fn next(
         })?;
         shown.nodes.push(node.node);
         shown.occasions.push(id);
+    }
+    // The other element of a pair of two scopes: printed, marked with its
+    // scope. It gets no occasion and no weight (section 32.5).
+    if let Some(unseen) = place.unseen
+        && let Some(theirs) = txn.unviewed().element_node(unseen)?
+    {
+        let scopes = Scopes::read(txn)?;
+        lines.push(format!(
+            "means alike, in the scope {} outside this view:",
+            scopes.name_of(theirs.scope)
+        ));
+        lines.extend(full_lines(txn.unviewed(), &theirs)?);
+        if let Some(ours) = place_nodes.first()
+            && let Some(meeting) = scopes.meeting(ours.scope, theirs.scope)
+        {
+            lines.push(format!(
+                "if both say one thing: mem write it with scope {} and source e{}, or mem merge",
+                scopes.name_of(meeting),
+                ours.current.get()
+            ));
+        }
+        shown.unseen = Some(unseen);
     }
     shown.frame = frame(FrameKind::Review, &lines);
     pass.reviews.push(ReviewRecord {
@@ -490,6 +663,9 @@ pub struct PassOutcome {
     pub nudged: Vec<(NodeId, f64)>,
     /// What stage D did.
     pub stage_d: StageD,
+    /// Each element written from an episode reviewed in the pass, with the
+    /// turn and what it started with (section 32.3).
+    pub lessons: Vec<(TurnNo, NodeId, f64)>,
 }
 
 /// Section 20.3, step 5: the table of section 17 for each reviewed element,
@@ -519,40 +695,79 @@ fn apply_reviews(
             .filter(|o| o.attention.amount > 0.0)
             .map(|o| o.node)
             .collect();
+        // What each element is credited with: what was measured on it, and
+        // on any element merged into it during the pass (section 32.4).
+        // The element kept need not be under review itself.
+        let mut credit: Vec<(NodeId, f64, bool)> = Vec::new();
         for occasion in &in_review {
-            let Some(mut node) = txn.element_node(occasion.node)? else {
+            let to = rows::kept_node(txn, occasion.node)?;
+            // Nothing is written for the one merged away: what was kept
+            // for it went with the merge.
+            let own = to == occasion.node;
+            match credit.iter_mut().find(|(node, _, _)| *node == to) {
+                Some(entry) => {
+                    entry.1 += counts(occasion);
+                    entry.2 |= own;
+                }
+                None => credit.push((to, counts(occasion), own)),
+            }
+        }
+        for (id, counting, reviewed) in credit {
+            let Some(mut node) = txn.element_node(id)? else {
                 continue;
             };
-            node.last_reviewed = Some(now);
+            if reviewed {
+                node.last_reviewed = Some(now);
+            }
             if !node.state.is_live() {
                 txn.put_element_node(&node)?;
                 continue;
             }
-            let kept = review.kept.contains(&node.node);
-            let counting = counts(occasion);
+            if !reviewed && (counting <= 0.0 || total <= 0.0) {
+                // Not under review and nothing was measured for it.
+                continue;
+            }
+            let kept = reviewed && review.kept.contains(&node.node);
             if counting > 0.0 && total > 0.0 {
                 // Attended: section 14, step 3, with the share of the pass
                 // and `e = 0`. The context is the other elements measured
                 // in the same review, each with presence 1.
                 let g = counting / total;
-                let mut strength = entry_or_zero(txn, node.node, node.node)?;
-                strength.weight += g;
-                enter(&mut strength.average, g, config.x);
-                txn.put_weight(&strength)?;
-                let mut prune = entry_or_zero(txn, node.node, PRUNING_NODE)?;
-                prune.weight -= g;
-                txn.put_weight(&prune)?;
-                let others: Vec<NodeId> = measured
-                    .iter()
-                    .copied()
-                    .filter(|other| *other != node.node)
-                    .collect();
-                for other in &others {
-                    let part = g / others.len() as f64;
-                    let mut entry = entry_or_zero(txn, node.node, *other)?;
-                    entry.weight += part;
-                    enter(&mut entry.average, part, config.x);
-                    txn.put_weight(&entry)?;
+                // One merged away during the pass is the element it was
+                // merged into (section 32.4).
+                let mut others: Vec<NodeId> = Vec::new();
+                for other in &measured {
+                    let other = rows::kept_node(txn, *other)?;
+                    if other != node.node && !others.contains(&other) {
+                        others.push(other);
+                    }
+                }
+                match shared::books(txn, &node) {
+                    // Shared among the loaded scopes that see the element
+                    // (section 31.8).
+                    Some(books) => {
+                        books.gain(txn, node.node, g, config.x)?;
+                        books.prune(txn, -g)?;
+                        for other in &others {
+                            books.gain(txn, *other, g / others.len() as f64, config.x)?;
+                        }
+                    }
+                    None => {
+                        let mut strength = entry_or_zero(txn, node.node, node.node)?;
+                        strength.weight += g;
+                        enter(&mut strength.average, g, config.x);
+                        txn.put_weight(&strength)?;
+                        let mut prune = entry_or_zero(txn, node.node, PRUNING_NODE)?;
+                        prune.weight -= g;
+                        txn.put_weight(&prune)?;
+                        for other in &others {
+                            let part = g / others.len() as f64;
+                            let mut entry = entry_or_zero(txn, node.node, *other)?;
+                            entry.weight += part;
+                            enter(&mut entry.average, part, config.x);
+                            txn.put_weight(&entry)?;
+                        }
+                    }
                 }
                 node.unanswered = 0;
                 node.unanswered_c = 0.0;
@@ -564,15 +779,15 @@ fn apply_reviews(
                     node.state = ElementState::Standing;
                 }
                 node.flagged = false;
-                settle(txn, &mut node, config.x)?;
+                shared::settle(txn, &mut node, config.x)?;
                 outcome.attended.push((node.node, g));
-            } else if node.flagged && node.state != ElementState::Standing && !kept {
+            } else if reviewed && node.flagged && node.state != ElementState::Standing && !kept {
                 // Not attended, flagged: one nudge per cooling off.
                 let strength = rows::strength(txn, node.node)?;
                 let amount = node.flag_strength * config.a_idle * wide.s_mean / (1.0 + strength);
                 let added = charge(txn, env, wide.h, node.node, amount, node.flag_strength)?;
                 node.flagged = false;
-                settle(txn, &mut node, config.x)?;
+                shared::settle(txn, &mut node, config.x)?;
                 if added > 0.0 {
                     outcome.nudged.push((node.node, added));
                 }
@@ -587,7 +802,7 @@ fn apply_reviews(
             }
             // Step 6: whatever a stage B review does, the valence counts
             // are then set to 0.
-            if place.is_some_and(|place| place.stage == IdleStage::B) {
+            if reviewed && place.is_some_and(|place| place.stage == IdleStage::B) {
                 node.v_for = 0;
                 node.v_against = 0;
                 node.marked = false;
@@ -595,9 +810,14 @@ fn apply_reviews(
             txn.put_element_node(&node)?;
         }
         // Step 6: a pair that was drawn gets `last_drawn = now`.
-        if let Some(place) = place
-            && place.stage == IdleStage::Pair
-            && let [a, b] = place.nodes[..]
+        let drawn = place
+            .filter(|place| place.stage == IdleStage::Pair)
+            .and_then(|place| match (&place.nodes[..], place.unseen) {
+                ([a, b], None) => Some((*a, *b)),
+                ([seen], Some(unseen)) => Some((*seen, unseen)),
+                _ => None,
+            });
+        if let Some((a, b)) = drawn
             && let Some(mut pair) = txn.pair(a, b)?
         {
             pair.last_drawn = Some(now);
@@ -622,11 +842,13 @@ pub fn end(
     env: &Env<'_>,
     ids: &mut IdPool<'_>,
     call: &PassCall,
+    meanings: &BTreeMap<TurnNo, PointMeaning>,
 ) -> MemResult<PassOutcome> {
     let mut pass = open_pass(txn)?;
     log(txn, ids, pass.id, call, OP_IDLE_END, Vec::new())?;
     if let Some(number) = pass.set_aside_turn {
         // Logged in the turn too: the steps after it are the turn's again.
+        let seat = rows::seat(txn);
         txn.put_command(&CommandRecord {
             id: CommandId(ids.take(IdKind::Command)?),
             session: call.session.clone(),
@@ -634,6 +856,7 @@ pub fn end(
             reply: call.reply,
             call_id: call.call_id.clone(),
             op: OP_IDLE_END.to_owned(),
+            seat,
             ..CommandRecord::default()
         })?;
     }
@@ -645,6 +868,9 @@ pub fn end(
         ..PassOutcome::default()
     };
     apply_reviews(txn, env, &wide, &pass, attention.total as f64, &mut outcome)?;
+    // What each element written from an episode starts with (section
+    // 32.3).
+    outcome.lessons = episodes::start_lessons(txn, env, ids, &wide, &pass, meanings)?.given;
     pass.open = false;
     txn.put_pass(&pass)?;
     if let Some(number) = pass.set_aside_turn
@@ -674,6 +900,7 @@ pub fn run_without_reviews(
     let mut wide = bump_seq(txn, env.config)?;
     let now = wide.now();
     let pass = PassRow {
+        seat: rows::seat(txn),
         id: PassId(ids.take(IdKind::Pass)?),
         session: None,
         begun: now,
@@ -681,6 +908,7 @@ pub fn run_without_reviews(
         reviews: Vec::new(),
         open: false,
         set_aside_turn: None,
+        lessons: Vec::new(),
     };
     txn.put_pass(&pass)?;
     let stage_d = stage_d(txn, env, &mut wide, now)?;

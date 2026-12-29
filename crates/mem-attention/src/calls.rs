@@ -296,7 +296,7 @@ mod tests {
         // Every operation for the model is a tool mem_<operation>.
         let model_ops = [
             "write", "look", "search", "respond", "revise", "fade", "list", "pending", "rate",
-            "index", "idle",
+            "amend", "index", "idle",
         ];
         for name in model_ops {
             let op = Operation::from_name(name).unwrap();

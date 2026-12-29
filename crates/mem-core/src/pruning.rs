@@ -22,6 +22,10 @@ use mem_types::{
 };
 use std::collections::BTreeSet;
 
+use crate::scopes::Scopes;
+use crate::shared;
+use mem_types::ScopeId;
+
 /// How many neighbours an element has: the other live elements whose
 /// meaning vector is at least `NEAR_ALIKE` near to its own (section 16).
 /// With no vector or no calibration an element has none: every element is
@@ -31,6 +35,19 @@ pub fn neighbours(
     env: &Env<'_>,
     calibration: Option<&Calibration>,
     node: NodeId,
+) -> StoreResult<u64> {
+    neighbours_among(txn, env, calibration, node, None)
+}
+
+/// [`neighbours`], counted among the elements visible wherever the element
+/// is: those whose scope is in `among`, the closure of its own (section
+/// 31.9). With no `among`, among all.
+pub fn neighbours_among(
+    txn: &dyn Txn,
+    env: &Env<'_>,
+    calibration: Option<&Calibration>,
+    node: NodeId,
+    among: Option<&BTreeSet<ScopeId>>,
 ) -> StoreResult<u64> {
     let Some(calibration) = calibration else {
         return Ok(0);
@@ -50,10 +67,9 @@ pub fn neighbours(
             {
                 continue;
             }
-            if txn
-                .element_node(row.node)?
-                .is_some_and(|other| other.state.is_live())
-            {
+            if txn.element_node(row.node)?.is_some_and(|other| {
+                other.state.is_live() && among.is_none_or(|among| among.contains(&other.scope))
+            }) {
                 count += 1;
             }
         }
@@ -106,9 +122,16 @@ pub fn regret(
 ) -> StoreResult<()> {
     wide.h = bounded_h(config, wide.h + config.h_up);
     let line = rows::work_line(config, wide.h);
-    let mut prune = crate::averages::entry_or_zero(txn, node.node, PRUNING_NODE)?;
-    prune.weight = line;
-    txn.put_weight(&prune)?;
+    match crate::shared::books(txn, node) {
+        // The seat's own part is set so that the effective value in this
+        // view is the line (section 31.6).
+        Some(books) => books.regret(txn, line)?,
+        None => {
+            let mut prune = crate::averages::entry_or_zero(txn, node.node, PRUNING_NODE)?;
+            prune.weight = line;
+            txn.put_weight(&prune)?;
+        }
+    }
     node.state = ElementState::Active;
     node.form = ElementForm::Stub;
     node.settle_base = line;
@@ -167,6 +190,9 @@ fn delete_trace(txn: &mut dyn Txn, node: NodeId) -> StoreResult<()> {
     txn.delete_words_of(Holder::Element(node))?;
     txn.delete_element_vector(node)?;
     txn.delete_row(node)?;
+    // What every other scope held for it goes with it (section 31.9).
+    txn.delete_layers_of(node)?;
+    txn.delete_records_of(node)?;
     txn.delete_element_node(node)
 }
 
@@ -203,6 +229,12 @@ pub fn stage_d(
     now: RoundNo,
 ) -> MemResult<StageD> {
     let config = env.config;
+    // Pruning is of the store, not of a view: every element is read as it
+    // is kept, and judged by the view that holds it furthest from the
+    // pruning node (section 31.9).
+    let scopes = Scopes::read(txn)?;
+    let txn = txn.unviewed_mut();
+    let across = !scopes.none_stored();
     let mut done = StageD::default();
     let mut in_open_turn: BTreeSet<NodeId> = BTreeSet::new();
     for turn in txn.open_turns()? {
@@ -215,7 +247,12 @@ pub fn stage_d(
     let mut live: Vec<(f64, ElementNode)> = Vec::new();
     for node in &all {
         if node.state.is_live() {
-            live.push((rows::prune_weight(txn, node.node)?, node.clone()));
+            let prune_weight = if across {
+                shared::least_prune_weight(txn, &scopes, node)?
+            } else {
+                rows::prune_weight(txn, node.node)?
+            };
+            live.push((prune_weight, node.clone()));
         }
     }
     live.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.node.cmp(&b.1.node)));
@@ -225,7 +262,9 @@ pub fn stage_d(
             continue;
         }
         if prune_weight > node.checked_weight {
-            let count = neighbours(txn, env, calibration.as_ref(), node.node)?;
+            let among = across.then(|| scopes.closure(node.scope));
+            let count =
+                neighbours_among(txn, env, calibration.as_ref(), node.node, among.as_ref())?;
             let at = lines(config, wide.h, uq(count));
             if prune_weight >= at.pruned {
                 cut_to_form(txn, env, &node, ElementForm::Stub)?;
@@ -262,6 +301,9 @@ pub fn stage_d(
         };
         if now.get().saturating_sub(pruned_at.get()) >= config.trace_life {
             delete_trace(txn, node.node)?;
+            if across {
+                crate::scopes::forget(txn, node.node)?;
+            }
             wide.h = bounded_h(config, wide.h - config.h_down);
             done.deleted.push(node.node);
         }

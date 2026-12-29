@@ -9,6 +9,7 @@
 //! to the pass: it is logged against the pass, opens no occasion in the
 //! turn that was set aside, and no point is computed after it (section 17).
 
+use super::Who;
 use super::{CallRef, Engine, PointShown, log_command, no_session, open_turn_row};
 use crate::attribution::{
     OP_IDLE_BEGIN, attribute_turn, note_pass_fade, pass_step, step_of_reply, take_pass_report,
@@ -27,13 +28,13 @@ use crate::responses::{ResponseInput, apply_response};
 use crate::rows;
 use crate::transaction::IdPool;
 use crate::triggers::{action_paths, normal_path};
-use crate::versions::{ReviseInput, ReviseOutcome, apply_revise, prepare_revise};
+use crate::versions::{PreparedRevise, ReviseInput, ReviseOutcome, apply_revise, prepare_revise};
 use mem_types::{
     AttentionReport, Check, CheckSpec, ChunkId, DocId, DocumentRow, ElementId, ElementState,
     ErrorCode, MemError, MemResult, NodeId, OccasionId, PassId, PassRow, PointKind, ReportSubject,
     Response, RoundNo, SearchMode, SessionId, TurnNo, Txn,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The open pass, if it is this session's.
 pub(super) fn pass_of(txn: &dyn Txn, session: Option<&SessionId>) -> MemResult<Option<PassRow>> {
@@ -124,7 +125,7 @@ impl Engine<'_> {
         call: &CallRef,
     ) -> MemResult<SearchOutcome> {
         let query = prepare_query(&self.env, words, mode, page)?;
-        self.run(|txn, ids| {
+        self.run_as(Who::Maybe(session), |txn, ids| {
             let origin = Origin {
                 session,
                 step: Self::origin_step(txn, session, call)?,
@@ -142,7 +143,7 @@ impl Engine<'_> {
         page: u64,
         call: &CallRef,
     ) -> MemResult<ListOutcome> {
-        self.run(|txn, ids| {
+        self.run_as(Who::Maybe(session), |txn, ids| {
             let origin = Origin {
                 session,
                 step: Self::origin_step(txn, session, call)?,
@@ -163,7 +164,7 @@ impl Engine<'_> {
             Some(turn) => self.meaning_of(turn.number)?,
             None => PointMeaning::default(),
         };
-        self.run(|txn, ids| {
+        self.run_as(Who::Maybe(session), |txn, ids| {
             let origin = Origin {
                 session,
                 step: Self::origin_step(txn, session, call)?,
@@ -182,7 +183,7 @@ impl Engine<'_> {
         id: ChunkId,
         call: &CallRef,
     ) -> MemResult<LookOutcome> {
-        self.run(|txn, ids| {
+        self.run_as(Who::Maybe(session), |txn, ids| {
             let origin = Origin {
                 session,
                 step: Self::origin_step(txn, session, call)?,
@@ -202,7 +203,7 @@ impl Engine<'_> {
         id: ElementId,
         call: &CallRef,
     ) -> MemResult<LookOutcome> {
-        self.run(|txn, ids| {
+        self.run_as(Who::InPass(session), |txn, ids| {
             let origin = Origin {
                 session: None,
                 step: None,
@@ -251,9 +252,14 @@ impl Engine<'_> {
         input: &ResponseInput,
         call: &CallRef,
     ) -> MemResult<OccasionId> {
-        self.run(|txn, ids| {
+        self.run_as(Who::InPass(session), |txn, ids| {
             let pass = idle::open_pass(txn)?;
             let (mut node, _) = rows::resolve_element(txn, id)?;
+            // A review resolves an element of any kind, and for every
+            // view: it needs the element's scope held `full`.
+            if input.response == Response::Resolve && node.state.is_live() {
+                crate::scopes::require_full(txn, node.scope)?;
+            }
             let mut occasion = txn
                 .occasions_of_pass(pass.id)?
                 .into_iter()
@@ -321,71 +327,98 @@ impl Engine<'_> {
         input: ReviseInput,
         call: &CallRef,
     ) -> MemResult<(ReviseOutcome, Option<PointShown>)> {
-        let prepared = self.read(|txn| prepare_revise(txn, &self.env, id, input.clone()))?;
-        let (outcome, turn) = self.run(|txn, ids| {
-            let pass = pass_of(txn, session)?;
-            let open = match (session, &pass) {
-                (Some(session), None) => open_turn_row(txn, session).ok(),
-                _ => None,
-            };
-            let origin = Origin {
-                session: if open.is_some() { session } else { None },
-                step: open
-                    .as_ref()
-                    .and_then(|turn| step_of_reply(turn.first_reply, call.reply)),
-            };
-            let outcome = apply_revise(txn, &self.env, ids, &prepared, &origin)?;
-            if let Some(pass) = pass {
-                idle::log(
-                    txn,
-                    ids,
-                    pass.id,
-                    &pass_call(session, call),
-                    "revise",
-                    outcome.names.clone(),
-                )?;
-                return Ok((outcome, None));
-            }
-            let (Some(session), Some(mut turn)) = (session, open) else {
-                return Ok((outcome, None));
-            };
-            let row = txn.session(session)?.ok_or_else(no_session)?;
-            let given = ResponseInput {
-                response: Response::Revise,
-                note: None,
-                rounds: None,
-                trigger: None,
-                step: origin.step,
-            };
-            apply_response(txn, &self.env, ids, &turn, &row, outcome.node, &given)?;
-            let seq = rows::store_wide(txn, self.env.config)?.seq;
-            log_command(
-                txn,
-                ids,
-                Some(session),
-                Some(turn.number),
-                None,
-                call,
-                "revise",
-                false,
-                outcome.names.clone(),
-                seq,
-            )?;
-            attribute_turn(txn, &self.env, ids, &mut turn)?;
-            txn.put_turn(&turn)?;
-            Ok((outcome, Some(turn.number)))
+        let prepared = self.read_as(Who::InPass(session), |txn| {
+            prepare_revise(txn, &self.env, id, input.clone())
         })?;
-        let point = match turn {
-            Some(turn) => Some(self.point(
+        let (outcome, turn) = self.run_as(Who::InPass(session), |txn, ids| {
+            self.revise_in(txn, ids, session, &prepared, call)
+        })?;
+        let point = self.point_of_revision(turn, &outcome, call)?;
+        Ok((outcome, point))
+    }
+
+    /// The point a revision made in an open turn is followed by.
+    pub(crate) fn point_of_revision(
+        &self,
+        turn: Option<TurnNo>,
+        outcome: &ReviseOutcome,
+        call: &CallRef,
+    ) -> MemResult<Option<PointShown>> {
+        match turn {
+            Some(turn) => Ok(Some(self.point(
                 turn,
                 PointKind::Response,
                 None,
                 Some(outcome.node),
                 call.reply,
-            )?),
-            None => None,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// A revision inside a transaction the caller holds, so that what
+    /// goes with it is done whole or not at all (section 32.4). It gives
+    /// the turn a point is owed in, if any.
+    pub(crate) fn revise_in(
+        &self,
+        txn: &mut dyn Txn,
+        ids: &mut IdPool<'_>,
+        session: Option<&SessionId>,
+        prepared: &PreparedRevise,
+        call: &CallRef,
+    ) -> MemResult<(ReviseOutcome, Option<TurnNo>)> {
+        let pass = pass_of(txn, session)?;
+        let open = match (session, &pass) {
+            (Some(session), None) => open_turn_row(txn, session).ok(),
+            _ => None,
         };
-        Ok((outcome, point))
+        let origin = Origin {
+            session: if open.is_some() { session } else { None },
+            step: open
+                .as_ref()
+                .and_then(|turn| step_of_reply(turn.first_reply, call.reply)),
+        };
+        let outcome = apply_revise(txn, &self.env, ids, prepared, &origin)?;
+        if let Some(pass) = pass {
+            idle::log(
+                txn,
+                ids,
+                pass.id,
+                &pass_call(session, call),
+                "revise",
+                outcome.names.clone(),
+            )?;
+            return Ok((outcome, None));
+        }
+        let (Some(session), Some(mut turn)) = (session, open) else {
+            return Ok((outcome, None));
+        };
+        let row = txn.session(session)?.ok_or_else(no_session)?;
+        let given = ResponseInput {
+            response: Response::Revise,
+            note: None,
+            rounds: None,
+            trigger: None,
+            step: origin.step,
+            together: 1,
+        };
+        apply_response(txn, &self.env, ids, &turn, &row, outcome.node, &given)?;
+        let seq = rows::store_wide(txn, self.env.config)?.seq;
+        log_command(
+            txn,
+            ids,
+            Some(session),
+            Some(turn.number),
+            None,
+            call,
+            "revise",
+            false,
+            outcome.names.clone(),
+            seq,
+        )?;
+        attribute_turn(txn, &self.env, ids, &mut turn)?;
+        txn.put_turn(&turn)?;
+        Ok((outcome, Some(turn.number)))
     }
 
     /// `mem_fade(id)` made in an idle review (section 15).
@@ -395,7 +428,7 @@ impl Engine<'_> {
         id: ElementId,
         call: &CallRef,
     ) -> MemResult<FadeOutcome> {
-        self.run(|txn, ids| {
+        self.run_as(Who::InPass(session), |txn, ids| {
             let pass = idle::open_pass(txn)?;
             let (node, _) = rows::resolve_element(txn, id)?;
             rows::require_live(&node)?;
@@ -413,11 +446,22 @@ impl Engine<'_> {
         })
     }
 
+    /// `mem idle due`: why a pass cannot start now, or nothing when one
+    /// can (section 20.3, step 1). It changes nothing.
+    pub fn idle_due(&self, session: Option<&SessionId>) -> MemResult<Option<&'static str>> {
+        // Read as `begin` would be, so that the seat is the pass's.
+        self.read_as(Who::Maybe(session), |txn| {
+            idle::why_not_due(txn, &self.env, session)
+        })
+    }
+
     /// `mem idle begin` (section 17). The caller has closed abandoned
     /// turns.
     pub fn idle_begin(&self, session: Option<&SessionId>, call: &CallRef) -> MemResult<PassId> {
         let call = pass_call(session, call);
-        self.run(|txn, ids| Ok(idle::begin(txn, &self.env, ids, &call)?.id))
+        self.run_as(Who::Maybe(session), |txn, ids| {
+            Ok(idle::begin(txn, &self.env, ids, &call)?.id)
+        })
     }
 
     /// `mem idle next`: the next place, or nothing when every place has
@@ -428,12 +472,14 @@ impl Engine<'_> {
         call: &CallRef,
     ) -> MemResult<Option<ReviewShown>> {
         let call = pass_call(session, call);
-        self.run(|txn, ids| idle::next(txn, &self.env, ids, &call))
+        self.run_as(Who::Pass(session), |txn, ids| {
+            idle::next(txn, &self.env, ids, &call)
+        })
     }
 
     /// `mem idle keep <id>`.
     pub fn idle_keep(&self, id: ElementId) -> MemResult<NodeId> {
-        self.run(|txn, _| {
+        self.run_as(Who::Pass(None), |txn, _| {
             let (node, _) = rows::resolve_element(txn, id)?;
             idle::keep(txn, node.node)?;
             Ok(node.node)
@@ -443,19 +489,46 @@ impl Engine<'_> {
     /// `mem idle end`: what the reviews measured is applied, then stage D.
     pub fn idle_end(&self, session: Option<&SessionId>, call: &CallRef) -> MemResult<PassOutcome> {
         let call = pass_call(session, call);
-        self.run(|txn, ids| idle::end(txn, &self.env, ids, &call))
+        // The closing context of each episode a lesson was written from,
+        // where its turn closed with no situation (section 32.3), made
+        // before the transaction.
+        let owed: Vec<TurnNo> = self.read(|txn| {
+            let Some(pass) = txn.open_pass()? else {
+                return Ok(Vec::new());
+            };
+            let mut owed = Vec::new();
+            for lesson in &pass.lessons {
+                if !owed.contains(&lesson.turn)
+                    && let Some(turn) = txn.turn(lesson.turn)?
+                    && !turn.spent
+                    && !crate::episodes::has_situation(&turn)
+                {
+                    owed.push(lesson.turn);
+                }
+            }
+            Ok(owed)
+        })?;
+        let mut meanings = BTreeMap::new();
+        for turn in owed {
+            meanings.insert(turn, self.meaning_of(turn)?);
+        }
+        self.run_as(Who::Pass(session), |txn, ids| {
+            idle::end(txn, &self.env, ids, &call, &meanings)
+        })
     }
 
     /// `mem idle run`: a pass with no reviews.
     pub fn idle_run(&self) -> MemResult<PassOutcome> {
-        self.run(|txn, ids| idle::run_without_reviews(txn, &self.env, ids))
+        self.run_as(Who::Maybe(None), |txn, ids| {
+            idle::run_without_reviews(txn, &self.env, ids)
+        })
     }
 
     /// An attention report (section 11), of a session or of the open pass.
     pub fn any_report(&self, report: &AttentionReport) -> MemResult<()> {
         match &report.subject {
             ReportSubject::Session(session) => self.report(session, report),
-            ReportSubject::Pass(id) => self.run(|txn, _| {
+            ReportSubject::Pass(id) => self.run_as(Who::Pass(None), |txn, _| {
                 let pass = idle::open_pass(txn)?;
                 if pass.id != *id {
                     return Err(MemError::refused(
@@ -509,7 +582,7 @@ impl Engine<'_> {
         call: &CallRef,
     ) -> MemResult<Vec<DocumentRow>> {
         let query = prepare_query(&self.env, words, mode, page)?;
-        self.read(|txn| {
+        self.read_as(Who::Maybe(session), |txn| {
             let origin = Origin {
                 session,
                 step: Self::origin_step(txn, session, call)?,
@@ -549,7 +622,7 @@ impl Engine<'_> {
         &self,
         session: &SessionId,
     ) -> MemResult<(Vec<FileCheckAsked>, BTreeSet<String>)> {
-        self.read(|txn| {
+        self.read_as(Who::Session(session), |txn| {
             let turn = open_turn_row(txn, session)?;
             let folder = txn.session(session)?.and_then(|row| row.working_folder);
             let mut asked = Vec::new();
@@ -594,7 +667,7 @@ impl Engine<'_> {
     /// among them are marked, and paths in a kept folder that are not
     /// indexed yet are given back for the caller to read and index.
     pub fn note_actions(&self, session: &SessionId) -> MemResult<TouchedDocuments> {
-        self.run(|txn, _| {
+        self.run_as(Who::Session(session), |txn, _| {
             let Ok(turn) = open_turn_row(txn, session) else {
                 return Ok(TouchedDocuments::default());
             };

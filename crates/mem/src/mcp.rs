@@ -15,6 +15,7 @@
 use crate::client::{Caller, Client};
 use crate::home::Home;
 use crate::tools;
+use mem_types::{Audience, Operation};
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -74,9 +75,21 @@ impl ToolServer {
     /// (section 30.2).
     fn claim(&mut self, op: &str, args: &Value) -> Result<Value, String> {
         let client = self.client()?;
-        Ok(client
+        client.take_reconnected();
+        let claimed = client
             .control("claim", json!({ "op": op, "args": args }))
-            .unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
+        // The store process this call was announced to may have gone
+        // between the announcement and this claim, and the announcement
+        // with it. A call nobody claims would be done in the wrong seat,
+        // so it is not done: asked again, it is announced again.
+        if claimed["session"].is_null() && client.take_reconnected() {
+            return Err(
+                "the store process was replaced while this call was on its way: call again"
+                    .to_owned(),
+            );
+        }
+        Ok(claimed)
     }
 
     /// Whether the project now uses another store than the one this tool
@@ -108,7 +121,8 @@ impl ToolServer {
         // of the turn stays in it; the hooks move at the next prompt, and
         // this tool server follows them then.
         let _ = self.client();
-        match crate::home::store_command(arguments["use"].as_str(), None) {
+        let words: Vec<&str> = arguments["use"].as_str().into_iter().collect();
+        match crate::home::store_command(&words, None, crate::home::Asker::Model) {
             Ok(text) => text_result(text, false),
             Err(message) => text_result(message, true),
         }
@@ -130,6 +144,16 @@ impl ToolServer {
             Value::Null => json!({}),
             _ => return text_result("bad_argument: the arguments are not an object".into(), true),
         };
+        // A project whose file cannot be read has nothing done for it,
+        // by a tool server that was started before the file was spoiled
+        // as by any other (section 31.2).
+        if crate::home::named_store().is_none()
+            && let Some(problem) = crate::home::Place::of(None).problem()
+        {
+            return text_result(problem, true);
+        }
+        // The call is claimed with its arguments as the harness gave
+        // them, which is how the hook announced it (section 30.2).
         let mut claimed = match self.claim(op.as_str(), &args) {
             Ok(claimed) => claimed,
             Err(message) => return text_result(message, true),
@@ -141,6 +165,17 @@ impl ToolServer {
                 Ok(claimed) => claimed,
                 Err(message) => return text_result(message, true),
             };
+        }
+        // Where the session sits is the client's to say, not the model's.
+        if let Some(given) = args.as_object_mut() {
+            for key in tools::CLIENT_ARGS {
+                given.remove(key);
+            }
+        }
+        if op == Operation::Scope
+            && let Err(message) = tools::model_scope_args(&args)
+        {
+            return text_result(message, true);
         }
         let mut caller = Caller::session(self.session.clone());
         let client = match self.client() {
@@ -156,6 +191,12 @@ impl ToolServer {
             && let Ok(folder) = std::env::current_dir()
         {
             args["working_folder"] = json!(folder.to_string_lossy());
+        }
+        crate::home::seat_args(&mut args, op.as_str(), None, None);
+        // A call no session has claimed is still a call from this project:
+        // it is read and written in the project's scope, never in the root.
+        if caller.session.is_none() && op.audience() == Audience::Model {
+            crate::home::seat_outside_session(&mut args, None);
         }
         let outcome = client.ask(&caller, op.as_str(), args);
         if caller.session.is_some() {

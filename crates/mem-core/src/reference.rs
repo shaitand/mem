@@ -342,7 +342,7 @@ pub fn elements_about_document(
         let points_in = version.sources.iter().any(|source| match source {
             Source::Chunk { identity, .. } => identity.path == path,
             Source::Document { path: theirs } => theirs == path,
-            Source::Element { .. } => false,
+            Source::Element { .. } | Source::Turn { .. } => false,
         });
         if points_in {
             about.push((node, version));

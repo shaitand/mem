@@ -12,12 +12,24 @@
 use crate::attention::AttentionReport;
 use crate::ids::{
     CommandId, ComponentId, ElementId, ExposureId, IdRef, NodeId, OccasionId, PassId, PointId,
-    RequestId, RoundId, RoundNo, SessionId, TurnNo,
+    RequestId, RoundId, RoundNo, ScopeId, SessionId, TurnNo,
 };
 use crate::meaning::MeaningVector;
 use crate::node::ContextEntry;
 use crate::num::WallMs;
+use crate::scope::StackEntry;
 use serde::{Deserialize, Serialize};
+
+/// Whether a flag is unset: such a flag is left out of the stored text, so
+/// that a record made before the flag existed reads and writes the same.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn is_no_count(count: &u64) -> bool {
+    *count == 0
+}
+
+pub(crate) fn is_false(flag: &bool) -> bool {
+    !*flag
+}
 
 /// The rating of a round (section 14): worse than usual, about usual, or
 /// better than usual.
@@ -82,6 +94,29 @@ pub struct StoreWide {
     pub meaning_by: Option<ComponentId>,
     /// The last `RATE_WIN` ratings, oldest first.
     pub rating_window: Vec<Rating>,
+    /// The running mean of the total thinking of the measured turns of
+    /// the root seat (section 32.1).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub t_mean: f64,
+    /// How many turns `t_mean` holds.
+    #[serde(default, skip_serializing_if = "is_none_yet")]
+    pub t_count: u64,
+    /// The running mean of the total thinking of the measured turns of
+    /// the root seat that carried words of the user's own (section 11,
+    /// "Share"): what a usual turn takes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spoken_mean: f64,
+    /// How many turns `spoken_mean` holds.
+    #[serde(default, skip_serializing_if = "is_none_yet")]
+    pub spoken_count: u64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn is_none_yet(count: &u64) -> bool {
+    *count == 0
 }
 
 impl StoreWide {
@@ -99,6 +134,10 @@ impl StoreWide {
             last_idle: 0,
             meaning_by,
             rating_window: Vec::new(),
+            t_mean: 0.0,
+            t_count: 0,
+            spoken_mean: 0.0,
+            spoken_count: 0,
         }
     }
 
@@ -158,6 +197,23 @@ pub struct SessionRow {
     /// The session's working folder, against which paths are put in normal
     /// form (section 5.4).
     pub working_folder: Option<String>,
+    /// The seat of the session (section 31.2): the root where it names no
+    /// scope.
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub seat: ScopeId,
+    /// The scopes the session names, in order, each with the mode it was
+    /// named with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<StackEntry>,
+    /// The stack `scope use` named, which takes the place of what the
+    /// client gives from the session's next prompt (section 31.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_stack: Option<Vec<StackEntry>>,
+    /// Whether the session's stack is one `scope use` named. It then holds
+    /// for the session, whatever the client gives, until `scope use` with
+    /// no name gives the stack back to the client.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub own_stack: bool,
 }
 
 /// One scalar argument of an action, as the harness gave it.
@@ -189,6 +245,9 @@ pub struct ActionRecord {
     pub point: Option<PointId>,
     /// Set when the harness reported that the action happened (`acted`).
     pub acted: bool,
+    /// Whether the harness reported the action as failed (section 32.1).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failed: bool,
 }
 
 /// The three points of a turn (section 4).
@@ -290,6 +349,47 @@ pub struct TurnRow {
     pub unit: Option<String>,
     /// The idle pass this turn is set aside for, while it is (section 17).
     pub set_aside: Option<PassId>,
+    /// The seat the turn was opened in (section 31.2). The stack is read at
+    /// the prompt point and holds for the turn.
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub seat: ScopeId,
+    /// The mark `effort` (section 32.1): the ratio of the turn's total
+    /// thinking to the mean of its seat, where it was above that mean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<f64>,
+    /// The mark `cut_in`: the turn was closed by the opening of the next
+    /// turn on a new input.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_in: bool,
+    /// The mark `failed_then_done`: an action failed and a later action of
+    /// the same tool in the same round did not.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failed_then_done: bool,
+    /// The mark `faded`: a fade call was made in the turn.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub faded: bool,
+    /// Whether the turn carries no words of the user's own (section 11,
+    /// "Share"): it was opened by a notice of the harness or a message of
+    /// another agent, on the input the session already had, by a cut, or
+    /// by a command.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unspoken: bool,
+    /// For an unspoken turn that was measured: the mean thinking of the
+    /// measured turns of its seat as it stood when this turn closed. Its
+    /// shares are taken of that where the turn thought less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual_thinking: Option<f64>,
+    /// The mark `rated`: the rating of the turn's round, where that was
+    /// better or worse, with its `e`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rated: Option<(Rating, f64)>,
+    /// The idle pass that showed the turn as an episode (section 32.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<PassId>,
+    /// Whether the turn's free thinking has been given to a lesson
+    /// (section 32.3). It is given once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spent: bool,
 }
 
 /// A round record (section 5.8).
@@ -317,6 +417,23 @@ pub struct RoundRow {
     pub unit: Option<String>,
     /// Whether the round has closed.
     pub closed: bool,
+    /// How many answers the model was asked to look back at (section
+    /// 14.1): the most elements listed at one time.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub answers_listed: u32,
+    /// How many of them it left standing, with a word on why.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub answers_upheld: u32,
+    /// How many it gave another answer to.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub answers_amended: u32,
+    /// How many of its judgments took no measured thought.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub answers_unthought: u32,
+}
+
+fn is_none_listed(count: &u32) -> bool {
+    *count == 0
 }
 
 /// A rest (section 5.8): one per element and session.
@@ -345,6 +462,8 @@ pub enum IdleStage {
     Pair,
     /// Every other live element.
     C,
+    /// An episode: a closed turn that carries a mark (section 32.2).
+    E,
 }
 
 /// One place of an idle pass's stored selection: one element, or the two of
@@ -355,6 +474,22 @@ pub struct PassPlace {
     pub stage: IdleStage,
     /// The element, or the two elements of a pair.
     pub nodes: Vec<NodeId>,
+    /// In stage E, the turn that is the episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnNo>,
+    /// In a pair of two scopes (section 32.5), the element the pass's view
+    /// does not see. It is printed and gets no occasion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<NodeId>,
+}
+
+/// An element written from an episode in a review of it (section 32.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lesson {
+    /// The turn that is the episode.
+    pub turn: TurnNo,
+    /// The element written from it.
+    pub node: NodeId,
 }
 
 /// One review done in an idle pass (section 17).
@@ -385,6 +520,13 @@ pub struct PassRow {
     pub open: bool,
     /// The turn set aside for it, if any.
     pub set_aside_turn: Option<TurnNo>,
+    /// The seat it was made in (section 31.10).
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub seat: ScopeId,
+    /// The elements written from the episodes reviewed in it (section
+    /// 32.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<Lesson>,
 }
 
 /// A pair of elements that mean alike (section 5.9). `a` is the lower node
@@ -687,6 +829,24 @@ pub struct OccasionRecord {
     pub provisional: Option<ShownUndo>,
     /// Whether the occasion is closed (the end of its turn or pass).
     pub closed: bool,
+    /// The seat it was made in (section 31.10).
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub seat: ScopeId,
+    /// The answer as first given, where the model gave another on looking
+    /// back (section 14.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amended_from: Option<Response>,
+    /// Whether the model has judged this answer on looking back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub judged: bool,
+    /// How many elements the response that answered it answered.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub answered_with: u32,
+    /// For an occasion opened by such a judgment: the turn of the answer
+    /// judged. What its attention adds to other entries is divided among
+    /// the context of that turn, not of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_of: Option<TurnNo>,
 }
 
 /// The modes of a query (section 10).
@@ -801,6 +961,9 @@ pub struct ExposureRecord {
     pub round_no: RoundNo,
     /// What it is about.
     pub detail: ExposureDetail,
+    /// The seat it was made in (section 31.10).
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub seat: ScopeId,
 }
 
 /// One entry of the command log (section 21): every request, with what is
@@ -829,8 +992,15 @@ pub struct CommandRecord {
     /// The elements the command names: what the step that made it operates
     /// on (section 11, way 1).
     pub names: Vec<NodeId>,
+    /// The elements the command ended without naming them: one merged
+    /// away, which was live until this step (sections 11 and 32.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<NodeId>,
     /// The `seq` the request read (section 22.1, rule 7).
     pub seq_read: u64,
+    /// The seat it was made in (section 31.10).
+    #[serde(default, skip_serializing_if = "ScopeId::is_root")]
+    pub seat: ScopeId,
 }
 
 /// A committed request and its reply, so that a repeated request is answered

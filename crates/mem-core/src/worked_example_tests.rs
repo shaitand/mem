@@ -320,6 +320,7 @@ pub(super) fn response(response: Response, note: Option<&str>) -> ResponseInput 
         rounds: None,
         trigger: None,
         step: None,
+        together: 1,
     }
 }
 
@@ -466,7 +467,8 @@ fn r29_the_worked_example_follows_from_the_rules() {
         row.before_window,
         Some(BeforeWindow {
             last_attended: None,
-            recent_from: RoundNo(10)
+            recent_from: RoundNo(10),
+            unseen: false,
         })
     );
     assert_eq!((row.unanswered, row.insistent), (0, false));
@@ -496,6 +498,13 @@ fn r29_the_worked_example_follows_from_the_rules() {
     assert_eq!(offered, vec![p2, p1], "P2 is insistent, so P2 first");
     assert_eq!(pending, 1, "F1 waits in ring 1");
     assert!(frames[0].contains("1 more wait their turn"));
+    // The program's own line on how to answer stands first wherever there
+    // is an element to answer; the elements follow, then the note.
+    let lines: Vec<&str> = frames[0].lines().collect();
+    assert_eq!(lines[0], "<memory offered>");
+    assert_eq!(lines[1], crate::frames::ANSWER_DIRECTIVE);
+    assert!(lines[2].contains(" procedure: "), "{}", lines[2]);
+    assert_eq!(lines.len(), 6, "{lines:?}");
     // Step 1.
     engine.report(&session, &report(&session, &[200])).unwrap();
     let (_, point) = engine
@@ -513,6 +522,10 @@ fn r29_the_worked_example_follows_from_the_rules() {
         point.outcome.offered.is_empty(),
         "P2 is still unanswered: ring 1 stays shut"
     );
+    // A list that offers nothing asks for no answer: the note alone.
+    let quiet = point.outcome.frame.as_deref().expect("the pending note");
+    assert!(quiet.contains("more wait their turn"), "{quiet}");
+    assert!(!quiet.contains(crate::frames::DIRECTIVE_OPENING), "{quiet}");
     engine.shown(point.outcome.point).unwrap();
     // Step 2: a query names no element.
     engine
@@ -654,7 +667,8 @@ fn r29_the_worked_example_follows_from_the_rules() {
             row.before_window,
             Some(BeforeWindow {
                 last_attended: None,
-                recent_from: RoundNo(10)
+                recent_from: RoundNo(10),
+                unseen: false,
             })
         );
     }
