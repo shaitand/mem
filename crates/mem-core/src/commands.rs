@@ -351,6 +351,7 @@ impl Engine<'_> {
                 None,
                 Some(outcome.node),
                 call.reply,
+                None,
             )?)),
             None => Ok(None),
         }
@@ -401,6 +402,7 @@ impl Engine<'_> {
             trigger: None,
             step: origin.step,
             together: 1,
+            call: None,
         };
         apply_response(txn, &self.env, ids, &turn, &row, outcome.node, &given)?;
         let seq = rows::store_wide(txn, self.env.config)?.seq;

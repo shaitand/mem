@@ -9,8 +9,10 @@
 //! moving averages hold, and nothing more: it moves `prune_weight` back
 //! toward the pruning node by what attention had taken off, takes back the
 //! strength attention had added, and takes back what attention had added to
-//! the entries toward the nodes of the current context. It also cancels the
-//! element's attention in the open round up to the step of the call.
+//! the entries toward the nodes of the current context, and of the work the
+//! element was set aside in since it last bore on any. It also cancels the
+//! element's attention in the open round up to the step of the call, and
+//! the element rests as one set aside does.
 //!
 //! There is no clamp at the pruning threshold, and the call never takes
 //! back more than attention has added since the averages were last emptied.
@@ -18,7 +20,7 @@
 //! before it.
 
 use crate::Env;
-use crate::attribution::{attribute_pass, attribute_turn, note_pass_fade};
+use crate::attribution::{attribute_pass, attribute_turn, note_pass_fade, unused};
 use crate::averages::{entry_or_zero, settle_in_place, window};
 use crate::records::open_fetched;
 use crate::rows;
@@ -27,7 +29,7 @@ use crate::transaction::{IdPool, bump_seq};
 use mem_types::{
     ContextEntry, ElementNode, ErrorCode, ExposureDetail, ExposureId, ExposureRecord, FadeRecord,
     FadeTaken, IdKind, MemError, MemResult, MovingAverage, NodeId, NodeKind, PRUNING_NODE, PassRow,
-    ReportsSetting, RoundNo, TurnNo, TurnRow, Txn,
+    ReportsSetting, RestRow, RoundNo, SessionId, TurnNo, TurnRow, Txn,
 };
 
 /// What a fade call did: the record it leaves as exposure.
@@ -130,6 +132,101 @@ fn undo_in_root(
     Ok((prune_added, strength_taken, entries_taken, gain_passed))
 }
 
+/// Takes back what attention added to one entry of an element during the
+/// window its average holds, not below 0, and empties that average: step
+/// 6 of a fade call, for one entry (section 14.2, "Met and not so").
+/// Gives what was taken.
+pub fn take_back_entry(txn: &mut dyn Txn, node: &ElementNode, target: NodeId) -> MemResult<f64> {
+    if let Some(books) = shared::books(txn, node) {
+        return Ok(books.undo_entry(txn, target)?.unwrap_or(0.0));
+    }
+    let Some(mut entry) = txn.weight(node.node, target)? else {
+        return Ok(0.0);
+    };
+    let amount = window(&entry.average).min(entry.weight.max(0.0));
+    entry.weight -= amount;
+    entry.average = MovingAverage::default();
+    txn.put_weight(&entry)?;
+    Ok(amount)
+}
+
+/// The rules a fade call is made under now, as its record keeps them
+/// (section 33.2): it also takes back from the entries toward the work the
+/// element was set aside in, gives a rest and keeps the run.
+pub const FADE_RULE: u8 = 1;
+
+/// The nodes of the work the element was set aside in (section 15, step
+/// 6): the nodes present when it was shown, at each answer of the run that
+/// led here. The run is the answers of this seat that say the element was
+/// not used, from the latest back to the last answer that said it was;
+/// an answer given in an idle review is no part of it. Nodes of `f`, the
+/// element itself and the pruning node are left out: the call has dealt
+/// with those.
+fn aside_nodes(txn: &dyn Txn, row: &ElementNode, f: &[ContextEntry]) -> MemResult<Vec<NodeId>> {
+    let seat = rows::seat(txn);
+    let mut answers: Vec<_> = txn
+        .occasions_of_node(row.node)?
+        .into_iter()
+        .filter(|o| o.seat == seat && o.pass.is_none() && o.response.is_some())
+        .collect();
+    answers.sort_by_key(|o| std::cmp::Reverse(o.id));
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for answer in answers.iter().take_while(|o| unused(o)) {
+        for entry in &answer.showing.context {
+            let dealt = entry.node == row.node
+                || entry.node == PRUNING_NODE
+                || f.iter().any(|present| present.node == entry.node);
+            if !dealt && !nodes.contains(&entry.node) {
+                nodes.push(entry.node);
+            }
+        }
+    }
+    nodes.sort_unstable();
+    Ok(nodes)
+}
+
+/// Step 6 for the work the element was set aside in: what attention added
+/// during the window to each entry toward a node of it is taken back, as
+/// for a node of `F`. Entries that gave nothing back are left out.
+fn undo_aside(
+    txn: &mut dyn Txn,
+    row: &ElementNode,
+    f: &[ContextEntry],
+) -> MemResult<Vec<FadeTaken>> {
+    let mut taken = Vec::new();
+    for target in aside_nodes(txn, row, f)? {
+        let amount = take_back_entry(txn, row, target)?;
+        if amount > 0.0 {
+            taken.push(FadeTaken { target, amount });
+        }
+    }
+    Ok(taken)
+}
+
+/// What a fade call leaves on the element besides the weights (sections
+/// 12 and 15): the run of answers that led to it stands, and is doubted
+/// again only once it has grown; the warning it brought is answered; and
+/// the element rests in the session as one set aside does.
+fn after_fade(
+    txn: &mut dyn Txn,
+    env: &Env<'_>,
+    row: &mut ElementNode,
+    session: Option<&SessionId>,
+) -> MemResult<()> {
+    row.na_faded = Some(row.na_run);
+    row.na_warned = false;
+    if let Some(id) = session
+        && let Some(held) = txn.session(id)?
+    {
+        txn.put_rest(&RestRow {
+            node: row.node,
+            session: id.clone(),
+            rest_until: held.turn_count.saturating_add(env.config.rest),
+        })?;
+    }
+    Ok(())
+}
+
 /// The live element a fade call names, or the refusal.
 fn live_element(txn: &dyn Txn, node: NodeId) -> MemResult<ElementNode> {
     let row = txn
@@ -168,8 +265,9 @@ pub fn fade_in_turn(
         .copied()
         .collect();
     let (prune_added, strength_taken, entries_taken) = undo_window(txn, env, &mut row, now, &f)?;
-    // Faded: the run of `not_applicable` answers that led here is done.
-    row.na_run = 0;
+    let aside_taken = undo_aside(txn, &row, &f)?;
+    let session = turn.session.clone();
+    after_fade(txn, env, &mut row, Some(&session))?;
     txn.put_element_node(&row)?;
     let record = FadeRecord {
         node,
@@ -180,6 +278,8 @@ pub fn fade_in_turn(
         strength_taken,
         entries_taken,
         to_complete_at_close: config.reports == ReportsSetting::AtClose,
+        rule: FADE_RULE,
+        aside_taken,
     };
     let exposure = ExposureId(ids.take(IdKind::Exposure)?);
     txn.put_exposure(&ExposureRecord {
@@ -328,7 +428,8 @@ pub fn fade_in_pass(
     f.sort_by_key(|entry| entry.node);
     f.dedup_by_key(|entry| entry.node);
     let (prune_added, strength_taken, entries_taken) = undo_window(txn, env, &mut row, now, &f)?;
-    row.na_run = 0;
+    let aside_taken = undo_aside(txn, &row, &f)?;
+    after_fade(txn, env, &mut row, pass.session.as_ref())?;
     txn.put_element_node(&row)?;
     let record = FadeRecord {
         node,
@@ -339,6 +440,8 @@ pub fn fade_in_pass(
         strength_taken,
         entries_taken,
         to_complete_at_close: false,
+        rule: FADE_RULE,
+        aside_taken,
     };
     let exposure = ExposureId(ids.take(IdKind::Exposure)?);
     txn.put_exposure(&ExposureRecord {

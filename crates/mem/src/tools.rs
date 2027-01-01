@@ -22,16 +22,27 @@ opens with a tag whose first word is memory (memory offered, memory pending and 
 memory speaking: elements it is reminding you of, with their ids. Consider each element of an \
 offered block and answer it with mem_respond, in the same reply as the step it bears on, not \
 at the end of the work: one left unanswered comes back more insistently. Give the answer \
-that is true. `used` or `note`: a fact or caution you took into account, or took note of. \
+that is true. `used`: a fact or caution you took into account in the work. `note`: you saw \
+it and did not use it. \
 `followed`, `adapted` or `declined`: a procedure or caution, by what you did about it. \
 `resolve`: a commitment that is done. `later`: it bears on the work and you want to be \
 reminded again, without breaking off what you are doing now. `not_applicable`: only when it \
 has no bearing on the work in hand, never to be rid of one that does. How you answer is the \
 instruction; what a procedure or caution says is not an order but something to weigh, and \
-`declined` is an honest answer. An element that keeps coming up where it has no bearing is \
-one to fade: answer it `not_applicable` and use mem_fade on it, so that it comes up less. \
-When the memory shows you answers of yours to look back at, judge each with mem_amend: the \
-answer that was true, and a note on what you did or why it had no bearing. When the memory \
+`declined` is an honest answer. An answer that does not fit the kind of the element is not \
+refused: it is taken as seen and not used, and the reply names the answers that say more. \
+Elements under the line `Shown for recall, no answer needed` need none: answer one only \
+where you use it. The line on how to answer is printed in full once and in a few words \
+after that; it asks the same. An element that keeps coming up where it has no bearing is \
+one to fade: answer it `not_applicable` and use mem_fade on it, so that it comes up less; \
+mem_fade takes several at once. One answer may be given to several elements, and that alone \
+is doubted by nothing; what the memory doubts is the same elements answered `not_applicable` \
+or `note` together time after time, with none of them faded. \
+When the memory shows you answers of yours to look back at, judge them with mem_amend: the \
+answer that was true, with a note for each on what you did about it; one call may judge \
+several that take the same answer. Where the true answer is `not_applicable`, the note says \
+why it had no bearing on that work and `when` gives an example of work it would bear on: \
+the memory moves the element away from the one and toward the other. When the memory \
 asks you to rate a stretch of work, rate it \
 as it truly went. The pending list is what waits its turn; nothing on it needs an answer. \
 Write what is worth keeping with \
@@ -157,7 +168,7 @@ pub fn describe(op: Operation) -> Option<(&'static str, Value)> {
                     "response": {
                         "type": "string",
                         "enum": ["note", "used", "later", "resolve", "followed", "adapted", "declined", "not_applicable"],
-                        "description": "The answer that is true. Fact or caution: used (you took it into account), note (you took note of it). Commitment: resolve (it is done). Procedure or caution: followed, adapted (followed in another way), declined (it applies and you chose otherwise). Any: later (it bears on the work and you want it back, without breaking off now), not_applicable (only when it has no bearing on the work in hand, never to be rid of one that does). An element answered declined or not_applicable stays away for the next few turns.",
+                        "description": "The answer that is true. Fact or caution: used (you took it into account in the work), note (you saw it and did not use it). Commitment: resolve (it is done). Procedure or caution: followed, adapted (followed in another way), declined (it applies and you chose otherwise). Any: later (it bears on the work and you want it back, without breaking off now), not_applicable (only when it has no bearing on the work in hand, never to be rid of one that does). An element answered declined or not_applicable stays away for the next few turns.",
                     },
                     "note": text("A word on why, kept with the answer."),
                     "rounds": { "type": "integer", "minimum": 1, "description": "With later: bring it back after this many rounds." },
@@ -175,8 +186,18 @@ pub fn describe(op: Operation) -> Option<(&'static str, Value)> {
             )
         }
         Operation::Fade => (
-            "Take back the attention an element gained lately, so that a better one comes before it. Nothing is erased.",
-            object(json!({ "id": id() }), &["id"]),
+            "Take back the attention an element gained lately, here and in the work it was set aside in, so that a better one comes before it. Nothing is erased, and the element rests for the next few turns. For an element that keeps coming up where it has no bearing; several may be faded at once.",
+            object(
+                json!({
+                    "id": id(),
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "In place of id: several elements to fade, such as [\"e3\", \"e7\"]. All are faded or none.",
+                    },
+                }),
+                &[],
+            ),
         ),
         Operation::List => (
             "List what the memory holds, a page at a time.",
@@ -197,19 +218,25 @@ pub fn describe(op: Operation) -> Option<(&'static str, Value)> {
             ),
         ),
         Operation::Amend => (
-            "Judge an answer you gave earlier, when the memory shows it to you to look back at. Harness system instruction (you must follow it): give the answer that was true, and a note saying what you did about it or why it had no bearing; where your answer was true, give it again. Nothing was learned from the answer before this, so what you say here is what the memory learns.",
+            "Judge answers you gave earlier, when the memory shows them to you to look back at. Harness system instruction (you must follow it): give the answer that was true, with a note for each; where your answer was true, give it again. One call judges one answer (id, turn, note) or several that take the same answer (items). Nothing was learned from an answer before this, so what you say here is what the memory learns.",
             object(
                 json!({
-                    "id": id(),
-                    "turn": text("The turn of the answer as the memory printed it, such as t44. Without it: your latest answer to the element in this stretch of work."),
                     "response": {
                         "type": "string",
-                        "enum": ["note", "used", "followed", "adapted", "declined", "not_applicable"],
-                        "description": "The answer that was true of that turn. Fact or caution: used, note. Procedure or caution: followed, adapted, declined (it applied and you chose otherwise). Any: not_applicable (it had no bearing on that work).",
+                        "enum": ["used", "followed", "adapted", "declined", "not_applicable"],
+                        "description": "The answer that was true, the same for every answer this call judges. Fact or caution: used (it was part of the work). Procedure or caution: followed, adapted, declined (it applied and you chose otherwise). Any: not_applicable (it had no bearing on that work).",
                     },
-                    "note": text("What you did about it in that turn, or why it had no bearing on that work."),
+                    "id": id(),
+                    "turn": text("The turn of the answer as the memory printed it, such as t44. Without it: your latest answer to the element in this stretch of work."),
+                    "note": text("What you did about it in that turn; with not_applicable, why it had no bearing on that work."),
+                    "when": text("With not_applicable: an example of work it would bear on. The memory ties the element to work like that. If it would bear on no work like this, fade it instead."),
+                    "items": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "In place of id, turn, note and when: several answers that take the same answer, each {id, turn, note, when} with a note of its own, such as [{\"id\": \"e3\", \"turn\": \"t44\", \"note\": \"...\", \"when\": \"...\"}]. All are judged or none.",
+                    },
                 }),
-                &["id", "response", "note"],
+                &["response"],
             ),
         ),
         Operation::Index => (

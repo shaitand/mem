@@ -23,7 +23,7 @@
 //! another seat puts toward the pruning node there moves `settle_base` by
 //! the same amount, so the root seat's own account is as it was.
 
-use crate::averages::{enter, window};
+use crate::averages::{enter, lower_average, window};
 use crate::view::part;
 use mem_types::{
     Account, Config, ContextEntry, ElementNode, FadeTaken, LayerEntry, NodeId, PRUNING_NODE,
@@ -238,6 +238,33 @@ impl Books {
             enter(account.averages.entry(target).or_default(), added, x);
         }
         raw.put_record(&record)
+    }
+
+    /// What a judgment takes off one entry (section 14.2): each sharer's
+    /// record gives up its part, not below 0, and that part leaves the
+    /// window of the seat's account for that scope. Gives what was taken.
+    pub fn lower(&self, txn: &mut dyn Txn, target: NodeId, amount: f64) -> StoreResult<f64> {
+        let raw = txn.unviewed_mut();
+        let mut record = self.record(raw)?;
+        let mut taken = 0.0;
+        for (scope, amount) in self.parts(amount) {
+            if amount.is_nan() || amount <= 0.0 {
+                continue;
+            }
+            let given = -add_part(raw, scope, self.node, target, -amount)?;
+            if given > 0.0 {
+                if let Some(average) = record
+                    .accounts
+                    .get_mut(&scope)
+                    .and_then(|account| account.averages.get_mut(&target))
+                {
+                    lower_average(average, given);
+                }
+                taken += given;
+            }
+        }
+        raw.put_record(&record)?;
+        Ok(taken)
     }
 
     /// A change to the entry toward the pruning node that is not a pull: a

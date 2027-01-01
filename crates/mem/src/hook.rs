@@ -49,6 +49,8 @@ pub enum Event {
     Stop,
     /// The session ends.
     SessionEnd,
+    /// The harness shortened the session's context.
+    Compacted,
 }
 
 impl Event {
@@ -61,6 +63,7 @@ impl Event {
             "post-tool-failure" => Event::PostToolFailure,
             "stop" => Event::Stop,
             "session-end" => Event::SessionEnd,
+            "compacted" => Event::Compacted,
             _ => return None,
         })
     }
@@ -74,6 +77,7 @@ impl Event {
             Event::PostToolFailure => "post-tool-failure",
             Event::Stop => "stop",
             Event::SessionEnd => "session-end",
+            Event::Compacted => "compacted",
         }
     }
 }
@@ -351,7 +355,9 @@ impl Kept {
         input["session_id"].as_str()?;
         let seat = match event {
             Event::Prompt => seat_of(input),
-            Event::PreTool => return None,
+            // Lost, a shortening costs one full instruction unsaid: it is
+            // not kept for later.
+            Event::PreTool | Event::Compacted => return None,
             Event::PostTool | Event::PostToolFailure => {
                 let tool = input["tool_name"].as_str()?;
                 let calls = CallTest::with_command_tools(&home.config.command_tools);
@@ -559,7 +565,12 @@ fn work<S: Asks>(
     let calls = CallTest::with_command_tools(&home.config.command_tools);
     let mut caller = Caller::session(Some(session.clone()));
     let within = later.and_then(|entry| entry.transcript_len);
-    let mut reader = read_transcript(home, &calls, input, within);
+    // After a shortening the transcript is not what it was: nothing is
+    // measured from it at that event.
+    let mut reader = match event {
+        Event::Compacted => None,
+        _ => read_transcript(home, &calls, input, within),
+    };
     if let Some(reader) = reader.as_mut() {
         send_report(client, home, &session, reader);
     }
@@ -705,6 +716,11 @@ fn work<S: Asks>(
                 "close-turn",
                 client.ask(&caller, "close-turn", json!({ "checks": checks })),
             )?;
+        }
+        Event::Compacted => {
+            // What the session was told in full may be gone from what the
+            // model reads: it is told in full again (section 9.3).
+            sent("compacted", client.ask(&caller, "compacted", json!({})))?;
         }
         Event::SessionEnd => {
             sent("end-session", client.ask(&caller, "end-session", json!({})))?;

@@ -83,11 +83,11 @@ pub use protocol::{
 };
 pub use records::{
     ActionArg, ActionRecord, AttentionPart, CallWays, CommandRecord, Complied, Confidence,
-    ElementVectorRow, ExposureDetail, ExposureRecord, FadeRecord, FadeTaken, IdleStage, InputRef,
-    Lesson, MetaRow, OccasionAttention, OccasionRecord, OccasionSource, PairRow, PassPlace,
-    PassRow, PendingEntry, PointKind, PointRecord, Rating, ReportOwner, ReportRow, RequestRecord,
-    Response, RestRow, ReviewRecord, RoundRow, SearchMode, SessionRow, Showing, ShowingKind,
-    ShownUndo, StoreWide, TurnRow,
+    ElementVectorRow, ExposureDetail, ExposureRecord, FadeRecord, FadeTaken, Heard, IdleStage,
+    InputRef, JudgedAt, Lesson, MetaRow, OccasionAttention, OccasionRecord, OccasionSource,
+    PairRow, PassPlace, PassRow, PendingEntry, PointKind, PointRecord, Rating, ReportOwner,
+    ReportRow, RequestRecord, Response, RestRow, ReviewRecord, RoundRow, SearchMode, SessionRow,
+    Showing, ShowingKind, ShownUndo, StoreWide, TurnRow,
 };
 pub use reference::{
     ChunkIdentity, ChunkPiece, ChunkRow, ContentHash, DocumentRow, Holder, WordKind, WordRow,

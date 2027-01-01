@@ -14,22 +14,34 @@
 //! A request whose id was answered before is answered from the record
 //! (section 22.1, rule 4).
 
-use crate::frames::{FrameKind, fade_line, frame};
-use crate::responses::{FileCheck, ResponseInput};
+use crate::attribution::unused_answer;
+use crate::frames::{FrameKind, fade_line, faded_again_line, frame, misfit_line, unrested_line};
+use crate::responses::{FileCheck, ResponseInput, applies_to};
 use crate::rows;
 use crate::scopes::Named;
-use crate::sequence::{CallRef, Engine, OpenTurn};
+use crate::sequence::{Amending, CallRef, Engine, OpenTurn};
 use crate::transaction::{self, IdPool};
 use crate::triggers::{TriggerInput, find_or_make, normal_spec};
 use crate::turn_close::{META_TURNS_CLOSED, META_TURNS_UNMEASURED, count_of};
 use crate::versions::{ReviseInput, WriteInput};
 use mem_types::{
-    AttentionReport, Check, CheckSpec, DocId, DocumentRow, ElementForm, ElementId, ElementKind,
-    ElementState, ErrorCode, IdRef, MemError, MemResult, NodeId, Operation, PointId, Rating, Reply,
-    Request, RequestRecord, Response, ScopeMode, SearchMode, SessionId, TriggerType, WallMs,
+    AttentionReport, Audience, Check, CheckSpec, DocId, DocumentRow, ElementForm, ElementId,
+    ElementKind, ElementState, ErrorCode, IdRef, MemError, MemResult, NodeId, Operation, Outcome,
+    PointId, Rating, Reply, Request, RequestRecord, Response, ScopeMode, SearchMode, SessionId,
+    TriggerType, WallMs,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The answers that say what was done about an element: the ones named to
+/// a model whose answer does not fit the element's kind (section 12).
+const FITTING: [Response; 5] = [
+    Response::Used,
+    Response::Followed,
+    Response::Adapted,
+    Response::Declined,
+    Response::Resolve,
+];
 
 fn bad(message: impl Into<String>) -> MemError {
     MemError::refused(ErrorCode::BadArgument, message)
@@ -100,13 +112,13 @@ fn element_id(args: &Map<String, Value>, name: &str) -> MemResult<ElementId> {
     }
 }
 
-/// The elements a response names: `ids`, a list, or `id`, one id or
-/// several with commas between them. Each is named once, in the order
-/// given.
+/// The elements a response or a fade names: `ids`, a list, or `id`, one
+/// id or several with commas or spaces between them. Each is named once,
+/// in the order given.
 fn element_ids(args: &Map<String, Value>) -> MemResult<Vec<ElementId>> {
     let named: Vec<String> = match args.get("ids") {
         None | Some(Value::Null) => required(args, "id")?
-            .split(',')
+            .split(|c: char| c == ',' || c.is_whitespace())
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty())
             .collect(),
@@ -569,6 +581,7 @@ impl Handler<'_, '_> {
                     trigger: lease_trigger,
                     step: None,
                     together: u32::try_from(elements.len()).unwrap_or(u32::MAX),
+                    call: None,
                 };
                 let line = format!(
                     "{} recorded for {}",
@@ -591,11 +604,43 @@ impl Handler<'_, '_> {
                 // An element answered `not_applicable` time after time is
                 // one to fade, or one answered untruly (section 12).
                 let mut lines = vec![line];
-                if response == Response::NotApplicable {
+                let stand = engine.na_runs(self.session()?, &elements)?;
+                // An answer that does not fit the element's kind is not
+                // refused: it is taken as seen, and a few words say so.
+                for held in stand.iter().filter(|held| held.misfit) {
+                    let fit: Vec<&str> = FITTING
+                        .iter()
+                        .filter(|answer| applies_to(**answer, held.kind))
+                        .map(|answer| answer.as_str())
+                        .collect();
+                    lines.push(misfit_line(
+                        &IdRef::Element(held.id).to_string(),
+                        held.kind.as_str(),
+                        response.as_str(),
+                        &fit,
+                    ));
+                }
+                if unused_answer(response) || stand.iter().any(|held| held.misfit) {
                     let every = engine.env.config.na_fade;
-                    for (id, run) in engine.na_runs(self.session()?, &elements)? {
-                        if run > 0 && run % every == 0 {
-                            lines.push(fade_line(&IdRef::Element(id).to_string(), run));
+                    // Given together again after the memory doubted it:
+                    // no rest, and one line says so for all of them.
+                    let unrested: Vec<String> = stand
+                        .iter()
+                        .filter(|held| held.unrested)
+                        .map(|held| IdRef::Element(held.id).to_string())
+                        .collect();
+                    if !unrested.is_empty() {
+                        lines.push(unrested_line(&unrested));
+                    }
+                    for held in stand {
+                        let id = IdRef::Element(held.id).to_string();
+                        if held.unrested {
+                            // The line on rest has said what is to be done.
+                        } else if held.faded.is_some_and(|at| held.run == at + 1) {
+                            // Faded, and set aside again: said at once.
+                            lines.push(faded_again_line(&id));
+                        } else if held.run > 0 && held.run % every == 0 {
+                            lines.push(fade_line(&id, held.run));
                         }
                     }
                 }
@@ -605,46 +650,70 @@ impl Handler<'_, '_> {
                 }))
             }
             Operation::Amend => {
-                let id = element_id(&args, "id")?;
                 let response: Response = named(
                     args.get("response")
                         .ok_or_else(|| bad("`response` is missing"))?,
                     "the response",
                 )?;
-                let of_turn = match args.get("turn") {
-                    None | Some(Value::Null) => None,
-                    Some(_) => match id_ref(&args, "turn")? {
-                        IdRef::Turn(turn) => Some(turn),
-                        _ => return Err(bad("`turn` is not a turn, such as t44")),
-                    },
+                // One answer judged, by `id`, `turn`, `note` and `when`;
+                // or several that take the same answer, each an entry of
+                // `items` with those fields of its own.
+                let maps: Vec<Map<String, Value>> = match args.get("items") {
+                    None | Some(Value::Null) => vec![args.clone()],
+                    Some(Value::Array(list)) if !list.is_empty() => {
+                        list.iter().map(object).collect::<MemResult<_>>()?
+                    }
+                    Some(_) => {
+                        return Err(bad(
+                            "`items` is a list of answers, each with `id`, `note` and where it applies `turn` and `when`",
+                        ));
+                    }
                 };
-                let note = text(&args, "note")?;
-                let judged = engine.amend(
-                    self.session()?,
-                    id,
-                    of_turn,
-                    response,
-                    note.as_deref(),
-                    &call,
-                )?;
-                let element = IdRef::Element(id).to_string();
-                let turn = IdRef::Turn(judged.turn);
-                let mut lines = vec![if judged.before == judged.after {
-                    format!(
-                        "\"{}\" stands for {element} in {turn}",
-                        judged.after.as_str()
-                    )
-                } else {
-                    format!(
-                        "{element} in {turn} is now \"{}\", where it was \"{}\"",
-                        judged.after.as_str(),
-                        judged.before.as_str()
-                    )
-                }];
-                if judged.after == Response::NotApplicable
-                    && judged.na_run >= engine.env.config.na_fade
-                {
-                    lines.push(fade_line(&element, judged.na_run));
+                let mut held = Vec::with_capacity(maps.len());
+                for map in &maps {
+                    let of_turn = match map.get("turn") {
+                        None | Some(Value::Null) => None,
+                        Some(_) => match id_ref(map, "turn")? {
+                            IdRef::Turn(turn) => Some(turn),
+                            _ => return Err(bad("`turn` is not a turn, such as t44")),
+                        },
+                    };
+                    held.push((
+                        element_id(map, "id")?,
+                        of_turn,
+                        text(map, "note")?,
+                        text(map, "when")?,
+                    ));
+                }
+                let items: Vec<Amending<'_>> = held
+                    .iter()
+                    .map(|(id, of_turn, note, when)| Amending {
+                        id: *id,
+                        of_turn: *of_turn,
+                        note: note.as_deref(),
+                        when: when.as_deref(),
+                    })
+                    .collect();
+                let mut lines = Vec::new();
+                for (id, judged) in engine.amend(self.session()?, response, &items, &call)? {
+                    let element = IdRef::Element(id).to_string();
+                    let turn = IdRef::Turn(judged.turn);
+                    let mut line = if judged.before == judged.after {
+                        format!(
+                            "\"{}\" stands for {element} in {turn}",
+                            judged.after.as_str()
+                        )
+                    } else {
+                        format!(
+                            "{element} in {turn} is now \"{}\", where it was \"{}\"",
+                            judged.after.as_str(),
+                            judged.before.as_str()
+                        )
+                    };
+                    if judged.toward.is_some() {
+                        line.push_str("; it is tied to work like your example");
+                    }
+                    lines.push(line);
                 }
                 done(json!({ "frames": [reply_frame(&lines)] }))
             }
@@ -669,25 +738,37 @@ impl Handler<'_, '_> {
                 }))
             }
             Operation::Fade => {
-                let id = element_id(&args, "id")?;
-                let outcome = if engine.in_pass(session)? {
-                    engine.fade_in_pass(session, id, &call)?
+                let elements = element_ids(&args)?;
+                let faded = if engine.in_pass(session)? {
+                    let [id] = elements[..] else {
+                        return Err(bad("an idle pass reviews one element at a time"));
+                    };
+                    vec![(id, engine.fade_in_pass(session, id, &call)?)]
                 } else {
                     self.ensure_turn(&args)?;
-                    engine.fade(self.session()?, id, &call)?
+                    engine.fade_each(self.session()?, &elements, &call)?
                 };
-                let record = &outcome.record;
-                let line = format!(
-                    "{} faded: {} added toward pruning, {} taken from its strength, {} weights to the context taken back",
-                    IdRef::Element(id),
-                    record.prune_added,
-                    record.strength_taken,
-                    record.entries_taken.len(),
-                );
+                let lines: Vec<String> = faded
+                    .iter()
+                    .map(|(id, outcome)| {
+                        let record = &outcome.record;
+                        format!(
+                            "{} faded: {} added toward pruning, {} taken from its strength, {} weights to the context taken back, {} to the work it was set aside in; it rests for the next few turns",
+                            IdRef::Element(*id),
+                            record.prune_added,
+                            record.strength_taken,
+                            record.entries_taken.len(),
+                            record.aside_taken.len(),
+                        )
+                    })
+                    .collect();
+                let sum = |of: fn(&mem_types::FadeRecord) -> f64| -> f64 {
+                    faded.iter().map(|(_, outcome)| of(&outcome.record)).sum()
+                };
                 done(json!({
-                    "frames": [reply_frame(&[line])],
-                    "prune_added": record.prune_added,
-                    "strength_taken": record.strength_taken,
+                    "frames": [reply_frame(&lines)],
+                    "prune_added": sum(|record| record.prune_added),
+                    "strength_taken": sum(|record| record.strength_taken),
                 }))
             }
             Operation::List => {
@@ -876,6 +957,10 @@ impl Handler<'_, '_> {
             Operation::EndSession => {
                 let closed = self.engine.end_session(self.session()?)?;
                 done(json!({ "round_closed": closed.map(|round| round.number.get()) }))
+            }
+            Operation::Compacted => {
+                self.engine.compacted(self.session()?)?;
+                done(Value::Null)
             }
             Operation::Stats => engine.stats().map(Some),
             Operation::Config => done(
@@ -1260,6 +1345,15 @@ pub fn handle_with(
             Reply::failed(id.clone(), ErrorCode::BadArgument, error.to_string())
         }),
     };
+    // A command of the model that was refused is counted, by its code, in
+    // the round of its session: how often the memory says no is part of
+    // what it costs to use (section 33.2).
+    if let Outcome::Failed(error) = &reply.outcome
+        && op.audience() == Audience::Model
+        && let Some(session) = &request.session
+    {
+        let _ = engine.count_refusal(session, error.code);
+    }
     // Only what was applied is remembered: a refusal changed nothing and
     // is worked out again if asked again.
     if reply.ok()

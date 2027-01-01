@@ -321,6 +321,7 @@ pub(super) fn response(response: Response, note: Option<&str>) -> ResponseInput 
         trigger: None,
         step: None,
         together: 1,
+        call: None,
     }
 }
 
@@ -354,6 +355,7 @@ fn open(
             &OpenTurn {
                 input_text: input.to_owned(),
                 first_reply: Some(1),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -502,7 +504,9 @@ fn r29_the_worked_example_follows_from_the_rules() {
     // is an element to answer; the elements follow, then the note.
     let lines: Vec<&str> = frames[0].lines().collect();
     assert_eq!(lines[0], "<memory offered>");
-    assert_eq!(lines[1], crate::frames::ANSWER_DIRECTIVE);
+    // One element went unanswered in round 21. One miss is not yet a
+    // reason to say in full again how to answer.
+    assert_eq!(lines[1], crate::frames::ANSWER_SHORT);
     assert!(lines[2].contains(" procedure: "), "{}", lines[2]);
     assert_eq!(lines.len(), 6, "{lines:?}");
     // Step 1.
@@ -522,10 +526,10 @@ fn r29_the_worked_example_follows_from_the_rules() {
         point.outcome.offered.is_empty(),
         "P2 is still unanswered: ring 1 stays shut"
     );
-    // A list that offers nothing asks for no answer: the note alone.
-    let quiet = point.outcome.frame.as_deref().expect("the pending note");
-    assert!(quiet.contains("more wait their turn"), "{quiet}");
-    assert!(!quiet.contains(crate::frames::DIRECTIVE_OPENING), "{quiet}");
+    // A list that offers nothing is not printed: how many wait was said
+    // with the list at the prompt.
+    assert_eq!(point.outcome.pending.len(), 1);
+    assert!(point.outcome.frame.is_none());
     engine.shown(point.outcome.point).unwrap();
     // Step 2: a query names no element.
     engine

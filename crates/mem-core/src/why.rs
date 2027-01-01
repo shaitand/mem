@@ -364,6 +364,9 @@ fn open_lines(
         "it already has an occasion in this turn".to_owned()
     } else if scene.at_rest.contains(&node.node) {
         "a rest is in force for it in this session".to_owned()
+    } else if scene.own_only && !(mine.call.own && kind == ShowingKind::Called) {
+        "a notice opened this turn and it has made no action yet: until it does, only what a trigger of its own calls is offered"
+            .to_owned()
     } else if !mine.can_offer {
         match node.state {
             ElementState::Leased => "it is leased, and nothing has ended the lease".to_owned(),

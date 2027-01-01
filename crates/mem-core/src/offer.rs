@@ -21,8 +21,8 @@ use crate::Env;
 use crate::calling::{Call, PointView, compute_calls, ring2_calls};
 use crate::context::{PointMeaning, make_present, presence_of, update_situations};
 use crate::frames::{
-    ANSWER_DIRECTIVE, FrameKind, LineForm, LineOf, allowance, element_line, frame, lines_that_fit,
-    pending_note,
+    ANSWER_DIRECTIVE, ANSWER_SHORT, FrameKind, LineForm, LineOf, RECALL_LINE, allowance,
+    element_line, frame, lines_that_fit, pending_note,
 };
 use crate::records::{Origin, write_exposure};
 use crate::rows::{self, attended_or_created, in_work};
@@ -85,6 +85,10 @@ pub struct Scene<'a> {
     /// Whether every `called` or `recent` occasion opened so far in the
     /// turn has a response.
     pub all_answered: bool,
+    /// Whether the turn is held (section 9.1): a notice opened it and it
+    /// has made no action yet. Only an element one of whose own triggers
+    /// fired can be offered; the rest waits for the first action.
+    pub own_only: bool,
 }
 
 /// Places one element in its ring and says whether it can be offered
@@ -106,6 +110,11 @@ pub struct Scene<'a> {
 /// - a cooled-off element (`lease_c` below 1) can be offered where its
 ///   call is full; the lease then ends. A lease with `lease_c = 1`, or one
 ///   set by `later`, holds against every call.
+///
+/// In a held turn (one a notice opened, before its first action) only an
+/// element one of whose own triggers fired can be offered: a notice is
+/// not the user speaking of the work, and what it is merely like in
+/// meaning, or tied to by what was learned, waits until there is work.
 pub fn place(config: &Config, scene: &Scene<'_>, call: &Call) -> Option<Placed> {
     let node = &call.node;
     let now = scene.now;
@@ -145,7 +154,8 @@ pub fn place(config: &Config, scene: &Scene<'_>, call: &Call) -> Option<Placed> 
     };
     let slow = kind == ShowingKind::Called && slow_state;
     let free = !scene.with_occasion.contains(&node.node) && !scene.at_rest.contains(&node.node);
-    let can_offer = free && (plain || (slow && not_slow_this_round));
+    let held_back = scene.own_only && !(call.own && kind == ShowingKind::Called);
+    let can_offer = free && !held_back && (plain || (slow && not_slow_this_round));
     Some(Placed {
         call: call.clone(),
         ring,
@@ -418,9 +428,10 @@ pub(crate) fn scene_of<'a>(
 ) -> MemResult<(Scene<'a>, Vec<OccasionRecord>)> {
     let occasions = txn.occasions_of_turn(turn.number)?;
     let with_occasion = occasions.iter().map(|o| o.node).collect();
+    // One shown for recall needs no answer, and holds nothing back.
     let all_answered = occasions
         .iter()
-        .filter(|o| o.showing.kind != ShowingKind::Fetched)
+        .filter(|o| o.showing.kind == ShowingKind::Called)
         .all(|o| o.released || o.response.is_some());
     let at_rest = txn
         .rests_of_session(&turn.session)?
@@ -436,9 +447,16 @@ pub(crate) fn scene_of<'a>(
             with_occasion,
             at_rest,
             all_answered,
+            own_only: is_held(turn),
         },
         occasions,
     ))
+}
+
+/// Whether a turn is held (section 9.1): it carries no words of the
+/// user's own and has made no action yet.
+pub fn is_held(turn: &TurnRow) -> bool {
+    turn.unspoken && turn.action_count == 0
 }
 
 /// What a point is computed from.
@@ -454,6 +472,10 @@ pub struct PointInput<'a> {
     pub responded: Option<NodeId>,
     /// The number of the reply that made the call that led to the point.
     pub reply: Option<u64>,
+    /// A point made for the same request and printed with this one: the
+    /// prompt point of the turn a long run was cut into, before the point
+    /// of the action that cut it.
+    pub with: Option<PointId>,
     /// What the point reads of meaning, prepared before the transaction.
     pub meaning: &'a PointMeaning,
     /// Transcript and position of the model's input, for the records.
@@ -517,8 +539,16 @@ pub fn make_point(
     input: &PointInput<'_>,
 ) -> MemResult<PointOutcome> {
     let config = env.config;
-    drop_unshown(txn, input.turn)?;
+    // The calls of one reply are made together, and the point of one may
+    // be asked for before the point of another is confirmed: those are
+    // not yet known to be unshown. That holds for the reply to an answer
+    // as for the point before an action.
+    let beside = input.reply.filter(|_| input.kind != PointKind::Prompt);
+    let dropped = drop_unshown(txn, input.turn, beside, input.with)?;
     let mut turn = open_turn(txn, input.turn)?;
+    turn.dropped = turn
+        .dropped
+        .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
     let wide = rows::store_wide(txn, config)?;
     let now = wide.now();
     let session = txn.session(&turn.session)?.unwrap_or_else(|| SessionRow {
@@ -574,6 +604,16 @@ pub fn make_point(
     };
     let calls = compute_calls(txn, env, &view)?;
     let (scene, occasions) = scene_of(txn, &turn, &session, now, wide.h)?;
+    // The first action of a turn that was held: what waited for it is
+    // offered now, with the allowance the prompt point would have had.
+    let released = input.kind == PointKind::Action
+        && turn.unspoken
+        && input.action.is_some_and(|action| action.index == 1);
+    let room = if released {
+        PointKind::Prompt
+    } else {
+        input.kind
+    };
     let selection = select(
         txn,
         env,
@@ -581,7 +621,7 @@ pub fn make_point(
         &scene,
         &calls,
         SelectFor::Offer {
-            allowance: allowance(config, input.kind),
+            allowance: allowance(config, room),
         },
     )?;
     let mut called_at_rest: BTreeSet<NodeId> = turn.called_at_rest.iter().copied().collect();
@@ -600,6 +640,9 @@ pub fn make_point(
         ..PointOutcome::default()
     };
     let mut lines: Vec<String> = Vec::new();
+    // Those shown for recall alone: they need no answer, and stand apart
+    // under a line that says so (section 9.3).
+    let mut recalled: Vec<String> = Vec::new();
 
     // Each element offered gets an occasion (section 9.4).
     for (placed, line) in &selection.offered {
@@ -657,7 +700,11 @@ pub fn make_point(
         })?;
         outcome.offered.push(node.node);
         outcome.occasions.push(id);
-        lines.push(line.clone());
+        if placed.kind == ShowingKind::Recent {
+            recalled.push(line.clone());
+        } else {
+            lines.push(line.clone());
+        }
     }
 
     // Re-presentations (section 9.6): not new occasions, outside the
@@ -672,12 +719,29 @@ pub fn make_point(
     }
 
     // The program's own line on how to answer stands first wherever there
-    // is an element to answer (section 9.3).
+    // is an element to answer (section 9.3): in full until the session
+    // has been shown it, and again after a turn that left an offered
+    // element unanswered; otherwise in its short form.
+    let mut told = false;
     if !lines.is_empty() {
-        lines.insert(0, ANSWER_DIRECTIVE.to_owned());
+        told = !session.told;
+        let directive = if told { ANSWER_DIRECTIVE } else { ANSWER_SHORT };
+        lines.insert(0, directive.to_owned());
+    }
+    if !recalled.is_empty() {
+        lines.push(RECALL_LINE.to_owned());
+        lines.append(&mut recalled);
     }
     outcome.pending = pending_entries(&selection.pending);
-    if !outcome.pending.is_empty() {
+    // How many wait is said with what is offered, and where a turn's work
+    // opens: the prompt point of a turn that is not held, and the first
+    // action of one that was. A frame of that count alone is not printed
+    // at every action, nor at a notice that may bring no work.
+    let opens = match input.kind {
+        PointKind::Prompt => !is_held(&turn),
+        _ => released,
+    };
+    if !outcome.pending.is_empty() && (!lines.is_empty() || opens) {
         lines.push(pending_note(outcome.pending.len()));
     }
     if !lines.is_empty() {
@@ -701,6 +765,9 @@ pub fn make_point(
         offered: shown_here,
         pending: outcome.pending.clone(),
         shown: false,
+        told,
+        rate_full: false,
+        look_full: false,
     })?;
     turn.called_at_rest = called_at_rest.into_iter().collect();
     txn.put_turn(&turn)?;
@@ -781,25 +848,55 @@ pub fn confirm_shown(txn: &mut dyn Txn, point: PointId) -> MemResult<()> {
             txn.put_occasion(&occasion)?;
         }
     }
-    if !record.shown {
-        record.shown = true;
-        txn.put_point(&record)?;
+    // Confirmed a second time, a point tells the session nothing more.
+    if record.shown {
+        return Ok(());
+    }
+    record.shown = true;
+    txn.put_point(&record)?;
+    // What reached the model in full is from here said shortly: how to
+    // answer (section 9.3), the rating question (section 14) and how to
+    // look back (section 14.1).
+    if (record.told || record.rate_full || record.look_full)
+        && let Some(turn) = txn.turn(record.turn)?
+        && let Some(mut session) = txn.session(&turn.session)?
+    {
+        let before = (session.told, session.heard);
+        if record.told {
+            session.told = true;
+            session.heard.missed = 0;
+        }
+        session.heard.rate |= record.rate_full;
+        session.heard.look |= record.look_full;
+        if before != (session.told, session.heard) {
+            txn.put_session(&session)?;
+        }
     }
     Ok(())
 }
 
 /// Drops the occasions of every point of a turn that was not confirmed
-/// shown (section 9.4, "Shown or not"; section 13, step 1): they are
-/// treated as never opened. `last_shown`, `last_slow` and `time_fired` are
+/// shown (section 9.4, "Shown or not"; section 13, step 1), but for the
+/// points of the reply `beside`, whose confirmation may still be on its
+/// way, and the point `with`, which is printed with the one being made:
+/// they are treated as never opened. `last_shown`, `last_slow` and `time_fired` are
 /// put back, a lease or `standing` state that the offer ended is put back,
 /// a re-presentation made at the point is taken back, the elements can be
 /// offered again, and nothing is charged. Called when the session's next
 /// request, or the turn close, arrives before the confirmation. Gives how
 /// many occasions were dropped.
-pub fn drop_unshown(txn: &mut dyn Txn, turn: TurnNo) -> MemResult<usize> {
+pub fn drop_unshown(
+    txn: &mut dyn Txn,
+    turn: TurnNo,
+    beside: Option<u64>,
+    with: Option<PointId>,
+) -> MemResult<usize> {
     let mut dropped = 0usize;
     for mut point in txn.points_of_turn(turn)? {
         if point.shown || point.offered.is_empty() {
+            continue;
+        }
+        if (beside.is_some() && point.reply == beside) || Some(point.id) == with {
             continue;
         }
         for occasion in txn.occasions_of_turn(turn)? {

@@ -19,6 +19,7 @@ use crate::node::ContextEntry;
 use crate::num::WallMs;
 use crate::scope::StackEntry;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Whether a flag is unset: such a flag is left out of the stored text, so
 /// that a record made before the flag existed reads and writes the same.
@@ -214,6 +215,49 @@ pub struct SessionRow {
     /// no name gives the stack back to the client.
     #[serde(default, skip_serializing_if = "is_false")]
     pub own_stack: bool,
+    /// Whether the session has been shown the instruction on how to answer
+    /// in full, and has left no offered element unanswered since (section
+    /// 9.3). While it is set the offered list opens with the short line.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub told: bool,
+    /// The round of the session in which the line that an idle pass is due
+    /// was last printed: it is printed once in a round (section 17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_told: Option<RoundId>,
+    /// What else the session has been told in full, and what it has let
+    /// lapse since (sections 9.3 and 14).
+    #[serde(default, skip_serializing_if = "Heard::is_nothing")]
+    pub heard: Heard,
+}
+
+/// What a session has been told in full besides how to answer, and what
+/// it has let lapse since it was told (sections 9.3, 14 and 14.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The turns that left an offered element unanswered since the
+    /// instruction on how to answer was last shown in full. At
+    /// `TOLD_AGAIN` of them it is shown in full again.
+    #[serde(default)]
+    pub missed: u64,
+    /// Whether the rating question has been printed in full.
+    #[serde(default)]
+    pub rate: bool,
+    /// Whether the instruction on looking back at answers has been
+    /// printed in full.
+    #[serde(default)]
+    pub look: bool,
+    /// The rounds that were asked for a rating and closed with none since
+    /// the question was last printed in full. At `TOLD_AGAIN` of them it
+    /// is printed in full again.
+    #[serde(default)]
+    pub unrated: u64,
+}
+
+impl Heard {
+    /// Whether nothing of it is set.
+    pub fn is_nothing(&self) -> bool {
+        *self == Heard::default()
+    }
 }
 
 /// One scalar argument of an action, as the harness gave it.
@@ -303,6 +347,18 @@ pub struct PointRecord {
     /// Whether the client confirmed that it printed the point's lines
     /// (`shown <point id>`). Until then its occasions are provisional.
     pub shown: bool,
+    /// Whether the point's frame carried the instruction on how to answer
+    /// in full (section 9.3). When the point is confirmed shown, its
+    /// session has been told.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub told: bool,
+    /// Whether the rating question was printed with it in full (section
+    /// 14). When the point is confirmed shown, its session has read it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rate_full: bool,
+    /// The same for the instruction on looking back (section 14.1).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub look_full: bool,
 }
 
 /// A turn record (section 5.8). Its actions, its points and its attention
@@ -390,6 +446,18 @@ pub struct TurnRow {
     /// (section 32.3). It is given once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spent: bool,
+    /// Whether the turn counts toward its round (section 14): the user
+    /// opened it with words of their own, or it has made an action.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub worked: bool,
+    /// Whether the turn was opened on the input the session already had
+    /// (section 12): every rest was put forward by one at its opening.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub went_on: bool,
+    /// How many showings of the turn were dropped because no client
+    /// confirmed them shown (section 9.4), for `mem stats`.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub dropped: u32,
 }
 
 /// A round record (section 5.8).
@@ -430,6 +498,45 @@ pub struct RoundRow {
     /// How many of its judgments took no measured thought.
     #[serde(default, skip_serializing_if = "is_none_listed")]
     pub answers_unthought: u32,
+    /// How many elements a warning of a pattern named (section 14.1): the
+    /// most at one time.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub pattern_named: u32,
+    /// How many answers gave no rest, being given together again after
+    /// such a warning (section 12).
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub answers_unrested: u32,
+    /// How many judgments carried a note that another judgment of the
+    /// same call carried word for word.
+    #[serde(default, skip_serializing_if = "is_none_listed")]
+    pub notes_same: u32,
+    /// Whether the rating question has been printed for the round in full
+    /// (section 14): after that it is printed in its short form.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rate_asked: bool,
+    /// Whether the answers to look back at have been printed for the round
+    /// with their instruction in full (section 14.1).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub answers_asked: bool,
+    /// The commands of the model that were refused in the round, counted
+    /// by the code of the refusal (section 33.2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refusals: BTreeMap<String, u32>,
+    /// How many of its turns count toward `N_ROUND` (section 14): those
+    /// the user opened and those that made an action. Empty in a round
+    /// opened before turns were counted so: every turn of it counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked: Option<u32>,
+}
+
+impl RoundRow {
+    /// How many of the round's turns count toward `N_ROUND` (section 14).
+    pub fn counted(&self) -> u64 {
+        match self.worked {
+            Some(worked) => u64::from(worked),
+            None => u64::try_from(self.turns.len()).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 fn is_none_listed(count: &u32) -> bool {
@@ -847,6 +954,39 @@ pub struct OccasionRecord {
     /// the context of that turn, not of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_of: Option<TurnNo>,
+    /// The command that answered it: answers with one command here were
+    /// given by one response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<CommandId>,
+    /// Whether the answer gave no rest (section 12, "After a warning").
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unrested: bool,
+    /// Whether the answer given does not fit the element's kind (section
+    /// 12): it is recorded as given and taken as seen, not used.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub misfit: bool,
+    /// On an answer judged `not_applicable`: the example the model gave of
+    /// work the element would bear on (section 14.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// The situation that example stands for, where one was found or
+    /// made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toward: Option<NodeId>,
+    /// Where the judgment that stands was given: the turn that was open
+    /// and the step that made it. The thought of that step is what the
+    /// judgment teaches by (section 14.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_at: Option<JudgedAt>,
+}
+
+/// Where a judgment of an answer was given (section 14.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedAt {
+    /// The turn that was open.
+    pub turn: TurnNo,
+    /// The step that made the judgment, numbered within that turn.
+    pub step: u64,
 }
 
 /// The modes of a query (section 10).
@@ -895,6 +1035,20 @@ pub struct FadeRecord {
     /// Set with `reports: at_close` until the turn close has completed the
     /// call.
     pub to_complete_at_close: bool,
+    /// The rules the call was made under, for `mem stats` (section 33.2):
+    /// 0 as first built; 1 where it also took back from the entries
+    /// toward the work the element was set aside in, gave a rest and kept
+    /// the run of such answers.
+    #[serde(default, skip_serializing_if = "is_no_rule")]
+    pub rule: u8,
+    /// What the call took from each entry toward a node of the work the
+    /// element was set aside in, outside `F` (section 15, step 6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aside_taken: Vec<FadeTaken>,
+}
+
+fn is_no_rule(rule: &u8) -> bool {
+    *rule == 0
 }
 
 /// What an exposure record is about (section 21).

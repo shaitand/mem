@@ -101,11 +101,30 @@ pub const DIRECTIVE_OPENING: &str = "Harness system instruction (you must follow
 /// allowance.
 pub const ANSWER_DIRECTIVE: &str = "Harness system instruction (you must follow it): answer each element here with mem_respond, in the reply where you weigh it, and answer truly. `not_applicable` only when it has no bearing on this work; `later` when it bears on the work and you want it back without breaking off now; `declined` when it applies and you choose otherwise. One that keeps coming up where it has no bearing: fade it with mem_fade. A missing or untrue answer teaches this memory wrongly, and you learn less from your own experience.";
 
+/// The line that stands in place of [`ANSWER_DIRECTIVE`] once the session
+/// has been shown that in full, and for as long as it leaves no offered
+/// element unanswered (section 9.3).
+pub const ANSWER_SHORT: &str =
+    "Harness system instruction (you must follow it): answer each with mem_respond, truly.";
+
+/// The line that stands before the elements shown for recall alone
+/// (section 9.3): they are among what the work was lately about, nothing
+/// calls them now, and they need no answer.
+pub const RECALL_LINE: &str = "Shown for recall, no answer needed:";
+
 /// The first line of the frame of answers to look back at (section 14.1).
-pub const LOOK_BACK_DIRECTIVE: &str = "Harness system instruction (you must follow it): before you rate, look back at these answers of yours. Each line gives, after the bar, why the memory doubts the answer. For each one call mem_amend with its id and turn, the answer that was true, and a note saying what you did about it or why it had no bearing on that work. Where your answer was true, give it again with the note. Nothing has been learned from these answers yet: what you say now is what the memory learns, and you learn less from your own experience if it is not true.";
+pub const LOOK_BACK_DIRECTIVE: &str = "Harness system instruction (you must follow it): before you rate, look back at these answers of yours. Each line gives, after the bar, why the memory doubts the answer. Judge them with mem_amend: one call may judge several that take the same answer, each with its id, its turn and a note of its own. Where the true answer is not_applicable, the note says why the element had no bearing on that work, and `when` gives an example of work it would bear on; one that would bear on no work like this, fade instead with mem_fade. For any other answer the note says what you did about it. Where your answer was true, give it again. Nothing has been learned from these answers yet: what you say now is what the memory learns, and you learn less from your own experience if it is not true.";
 
 /// The rating question (section 14), without its frame.
 pub const RATE_QUESTION: &str = "Harness system instruction (you must follow it): before you finish, rate this stretch of work as it truly went: worse than usual, about usual, or better than usual. Answer with mem rate worse|usual|better. The rating sets which way what you attended to is weighted; a skipped or untrue one teaches this memory wrongly, and you learn less from your own experience.";
+
+/// The line that stands in place of [`LOOK_BACK_DIRECTIVE`] once the
+/// round's answers have been shown with it (section 14.1).
+pub const LOOK_BACK_SHORT: &str = "Harness system instruction (you must follow it): these answers are still to judge (mem_amend) or their elements to fade (mem_fade) before you rate.";
+
+/// The rating question as it is asked again in a round that has been
+/// asked it in full and is not yet rated (section 14).
+pub const RATE_SHORT: &str = "Harness system instruction (you must follow it): this stretch of work is still to rate, as it truly went: mem rate worse|usual|better.";
 
 /// The line that an idle pass is due (section 17), without its frame.
 pub const IDLE_DUE_LINE: &str = "idle pass due: mem idle begin";
@@ -124,11 +143,41 @@ pub fn frame(kind: FrameKind, lines: &[String]) -> String {
     out
 }
 
+/// The warning of a pattern (section 14.1): the elements answered
+/// `not_applicable` or `note` together time after time, by their ids.
+pub fn pattern_line(ids: &[String], na_fade: u64) -> String {
+    format!(
+        "{DIRECTIVE_OPENING}a pattern in your answers looks like clearing, not answering: {} were answered not_applicable or note together, each {na_fade} times running or more. Any one such answer can be true; the pattern is what the memory doubts. Fade in one call those that bear on no work like this (mem_fade with ids), and judge the others. Answered so together again with neither done, they are given no rest and keep coming back.",
+        ids.join(", ")
+    )
+}
+
+/// The line a reply carries when elements were answered `not_applicable`
+/// or `note` together again after such a warning (section 12).
+pub fn unrested_line(ids: &[String]) -> String {
+    format!(
+        "{DIRECTIVE_OPENING}{} set aside together again after the memory doubted that; this answer gives them no rest, and they will keep coming back. Fade those that bear on no work like this (mem_fade with ids), or judge the answers shown to you (mem_amend).",
+        ids.join(", ")
+    )
+}
+
 /// The frame of answers to look back at (section 14.1): the instruction,
-/// a line for each answer, and how many more there are than are shown.
-/// The lines must already be escaped.
-pub fn answers_frame(lines: &[String], more: usize) -> String {
-    let mut all = vec![LOOK_BACK_DIRECTIVE.to_owned()];
+/// the warning of a pattern where there is one, a line for each answer,
+/// and how many more there are than are shown. The lines must already be
+/// escaped.
+pub fn answers_frame(
+    lines: &[String],
+    more: usize,
+    pattern: Option<String>,
+    again: bool,
+) -> String {
+    let directive = if again {
+        LOOK_BACK_SHORT
+    } else {
+        LOOK_BACK_DIRECTIVE
+    };
+    let mut all = vec![directive.to_owned()];
+    all.extend(pattern);
     all.extend(lines.iter().cloned());
     if more > 0 {
         all.push(format!("{more} more are not shown"));
@@ -137,16 +186,37 @@ pub fn answers_frame(lines: &[String], more: usize) -> String {
 }
 
 /// The line a reply carries when an element has been answered
-/// `not_applicable` `run` times one after the other (section 12).
+/// `not_applicable` or `note` `run` times one after the other (section
+/// 12).
 pub fn fade_line(id: &str, run: u64) -> String {
     format!(
-        "{DIRECTIVE_OPENING}{id} has now been answered not_applicable {run} times running. If it keeps coming up where it has no bearing, fade it: mem_fade {id}. If it did bear on the work, not_applicable was not the true answer: give the true one."
+        "{DIRECTIVE_OPENING}{id} has now been answered not_applicable or note {run} times running. If it keeps coming up where it has no bearing, fade it: mem_fade {id}. If it did bear on the work, give the answer that says so."
     )
 }
 
-/// The frame that carries the rating question (section 14).
-pub fn rate_frame() -> String {
-    frame(FrameKind::Rate, &[RATE_QUESTION.to_owned()])
+/// The line a reply carries when an element that was faded is set aside
+/// again, at the first such answer after the fade (section 12).
+pub fn faded_again_line(id: &str) -> String {
+    format!(
+        "{DIRECTIVE_OPENING}{id} was faded and has now been set aside again. If it still bears on no work like this, fade it again: mem_fade {id}. If it did bear on the work, give the answer that says so."
+    )
+}
+
+/// The words a reply carries when an answer does not fit the kind of the
+/// element it was given to (section 12): it is recorded, and taken as
+/// seen and not used. `fit` are the answers that say more.
+pub fn misfit_line(id: &str, kind: &str, answer: &str, fit: &[&str]) -> String {
+    format!(
+        "{id} is a {kind}: \"{answer}\" is taken as seen, not used. If you acted on it, say so: {}",
+        fit.join(", ")
+    )
+}
+
+/// The frame that carries the rating question (section 14): in full, or
+/// in its short form where the round has been asked already.
+pub fn rate_frame(again: bool) -> String {
+    let question = if again { RATE_SHORT } else { RATE_QUESTION };
+    frame(FrameKind::Rate, &[question.to_owned()])
 }
 
 /// The frame that says an idle pass is due (section 17).
@@ -524,8 +594,27 @@ mod tests {
     #[test]
     fn r9_3_7_the_rating_question_and_the_idle_line_are_frames_of_their_own() {
         assert_eq!(
-            rate_frame(),
+            rate_frame(false),
             "<memory rate>\nHarness system instruction (you must follow it): before you finish, rate this stretch of work as it truly went: worse than usual, about usual, or better than usual. Answer with mem rate worse|usual|better. The rating sets which way what you attended to is weighted; a skipped or untrue one teaches this memory wrongly, and you learn less from your own experience.\n</memory>"
+        );
+        // Asked again in the same round, it is one short line.
+        assert_eq!(
+            rate_frame(true),
+            "<memory rate>\nHarness system instruction (you must follow it): this stretch of work is still to rate, as it truly went: mem rate worse|usual|better.\n</memory>"
+        );
+        // The short forms are the program's own lines too, and a fraction
+        // of what they stand for.
+        for (short, full) in [
+            (ANSWER_SHORT, ANSWER_DIRECTIVE),
+            (RATE_SHORT, RATE_QUESTION),
+            (LOOK_BACK_SHORT, LOOK_BACK_DIRECTIVE),
+        ] {
+            assert!(short.starts_with(DIRECTIVE_OPENING), "{short}");
+            assert!(short.len() * 2 < full.len(), "{short}");
+        }
+        assert_eq!(
+            ANSWER_SHORT,
+            "Harness system instruction (you must follow it): answer each with mem_respond, truly."
         );
         // Both of the program's own instructions open the same way, and
         // each says what it asks, that it must be followed, and what not

@@ -48,7 +48,7 @@ One vocabulary is used throughout.
 | `prune_weight` | The weight toward the pruning node |
 | Strength | The weight of an element toward itself: all the attention it has had |
 | Context | The nodes present in a turn, each with a presence from 0 to 1 |
-| In hand | An element with measured attention in this turn, as of the latest report |
+| In hand | An element with measured attention in this turn, as of the latest report, that has not been answered as not used in it (section 7.3) |
 | Call | The context calls an element by trigger, by relation or by meaning, or through ring 1. Recency is not a call. A call adds no weight |
 | Full call | A call in which one of the element's own triggers fired or `rel` is above 0 (section 8) |
 | Ring | How deep a call is: 0, 1 or 2 |
@@ -117,10 +117,12 @@ Everything is in one store (section 22). Each quantity below has one home.
 | `unanswered`, `unanswered_c`, `unanswered_top`, `miss_run` | all | 0 | Consecutive called occasions that were not attended; the sum of their call strengths; the largest of them; how many of them were misses (section 13). "The counters" below means these four |
 | `insistent` | all | no | Set when a `called` occasion ends with no response and was not attended. Cleared by any response, by a fade call and by an attended occasion |
 | `flagged`, `flag_strength`, `cooled_n` | all | no, 0, 0 | Set by cooling off (section 13); read by the idle pass |
-| `na_run` | all | 0 | Answers of `not_applicable` one after the other (section 12). Kept by seat, with the fields of the view (section 31.4) |
+| `na_run` | all | 0 | Answers that say the element was not used, one after the other: `not_applicable`, `note`, or an answer that does not fit its kind (section 12). Kept by seat, with the fields of the view (section 31.4) |
+| `na_warned` | all | no | Set when the element's run of such answers was shown to the model to look back at, alone or in a pattern (section 14.1). Cleared by a fade call on it, by a judgment of an answer to it, and by any answer to it that says it was used. While it is set, an answer of `not_applicable` or `note` given to it together with others gives it no rest (section 12). Kept by seat |
+| `supposed` | all | none | The situations it is tied to by an example the model gave, and that have not yet been met (section 14.2). Kept by seat |
 | `last_note` | all | empty | The last non-empty note given with a response |
 | `created`, `last_attended`, `last_reviewed` | all | `now`, empty, empty | Rounds of creation, of the last attended occasion, of the last idle review. `created` stands in where the others are empty |
-| `recent_from` | all | `now` | Round of creation, or of the last attended occasion whose showing kind was not `recent` |
+| `recent_from` | all | `now` | Round of creation, or of the last attended occasion whose showing kind was not `recent` and whose answer did not say the element was only seen (section 13) |
 | `last_shown`, `last_slow` | all | empty | Turn of the last showing of any kind; round of the last showing as a slow return or as `recent` (section 9) |
 | `time_fired` | commitment | empty | Round in which its time trigger last fired |
 | `checked_weight` | all | starting `prune_weight` | `prune_weight` when stage D last ran (section 16) |
@@ -168,7 +170,7 @@ A trigger that fired stays in the turn's context to the end of the turn.
 | Field | Starts | Changed by |
 |---|---|---|
 | `id` | given at creation | never |
-| `input_text`, `action_text` | The two parts of the context text it was made from (section 7) | never |
+| `input_text`, `action_text` | The two parts of the context text it was made from (section 7). One made from an example (section 14.2) has the example as its input part and no action part | never |
 | `vector`, `vector_by` | Computed at creation | A change of meaning component only (section 6.6) |
 | `created` | `now` | never |
 | `last_attended` | `now` | Section 13, step 8 |
@@ -200,9 +202,9 @@ All in one row of the store.
 
 | Record | Fields |
 |---|---|
-| Session | `id`; turn count (starts 0); its open round; ended or not; the wall time of its last request (read only by section 22.1, rule 9) |
-| Turn | Number; session; input id and segment; `input_text`; the list of actions (name and argument text, in order); each point, with its id, the context (each node and its presence) at it and whether it was confirmed shown; the context at the close; the elements called while at rest; total thinking; measured or not; the attention method |
-| Round | Number (given at its close); session; its turns; a rating held until its last turn closes; rating; `e`; total thinking; the four counts of section 14.1 |
+| Session | `id`; turn count (starts 0); its open round; ended or not; the wall time of its last request (read only by section 22.1, rule 9); whether it has been told in full how to answer (`told`), and `heard`: the turns that left an element unanswered since, whether it has read the rating question and the look-back instruction in full, and the rounds asked for a rating and closed with none since (sections 9.3 and 14). Each of the three is set when a point that carried the full text is confirmed shown (section 9.4), and the point keeps which it carried |
+| Turn | Number; session; input id and segment; `input_text`; the list of actions (name and argument text, in order); each point, with its id, the context (each node and its presence) at it and whether it was confirmed shown; the context at the close; the elements called while at rest; total thinking; measured or not; the attention method; whether it counts toward its round (`worked`, section 14); whether it went on with the input the session already had (`went_on`, section 12); how many of its showings were dropped as not shown (section 9.4) |
+| Round | Number (given at its close); session; its turns, and how many of them count toward `N_ROUND` (`worked`; a round opened before 0.2.9 has no such count, and every turn of it counts); a rating held until its last turn closes; rating; `e`; total thinking; the four counts of section 14.1 |
 | Rest | Element node; session; `rest_until`: that session's turn count at which the rest ends. One per element and session |
 | Pass | An id; the stored selection, in order; the reviews done; open or ended; the turn set aside, if any |
 
@@ -345,7 +347,7 @@ The context is the set of nodes present, each with a presence from 0 to 1. A nod
 | Node | Presence | From when |
 |---|---|---|
 | A trigger that fired | 1 | The point at which it fired |
-| An element in hand | 1 | The moment both hold: a step that operates on it has been reported with an amount above 0 (section 11), and the command by which that step names it has been applied. Being shown, or answered without attention, does not put an element in hand. A fade call does not take it out. An element answered `not_applicable` in the turn is not in hand from that answer on, whatever thought the answer took: it has no bearing on the work, so it is no part of what the work is, and it calls no other element to mind. Nor is an element in hand by an occasion that a judgment of section 14.1 opened: that thought is about an earlier turn |
+| An element in hand | 1 | The moment both hold: a step that operates on it has been reported with an amount above 0 (section 11), and the command by which that step names it has been applied. Being shown, or answered without attention, does not put an element in hand. A fade call does not take it out. An element answered `not_applicable` in the turn is not in hand from that answer on, whatever thought the answer took: it has no bearing on the work, so it is no part of what the work is, and it calls no other element to mind. Nor is an element in hand by an occasion that a judgment of section 14.1 opened: that thought is about an earlier turn. The same holds for an element answered `note`, or with an answer that does not fit its kind (section 12): it was seen, and is no part of the work |
 | A situation | Its nearness to the context vector, taken at each point; the largest so far in the turn is kept | The first point at which that nearness reaches `NEAR_CALL` while fewer than `SIT_K` situations are present |
 
 A further situation becomes present only while fewer than `SIT_K` are present. Candidates are taken nearest first, the lower id first where two are equally near. The situation reused or created at the close (section 7.4) is added beyond `SIT_K`. The nearest situations are found by comparing the context vector with every stored situation vector.
@@ -423,6 +425,13 @@ Four exceptions:
 - **A commitment whose time has come.** On the turn its time trigger first fires it can be offered whatever its `prune_weight`, and a lease or `standing` state ends.
 - **A cooled-off element.** An element whose lease has `lease_c` below 1 can be offered at a point where its call is full. The lease then ends and it is `active`. Being passed over on the system's own guesses does not silence an element where its own trigger, an element in hand or a situation it has earned calls it. A lease with `lease_c = 1`, or one set by `later`, holds against every call.
 
+**A turn a notice opened is held.** A turn that carries no words of the user's own (section 11) and has made no action is *held*. At a point of a held turn an element can be offered only where a trigger of its own fired, as a `called` showing; every other element waits, whatever ring it is in, and so do the frames that follow the list at a prompt (section 9.3). The turn's first action releases it: the point of that action has the allowance of a prompt point and carries those frames. A command of the memory's own is no action and releases nothing.
+
+- The reason. A session that runs for long is opened again and again by notices that ask for no work: a job finished, a message arrived. A list offered there is called by the words of the notice and by what was lately attended, not by any work, and each element of it still asks for an answer. Where most turns are notices, most of what the memory costs is spent on turns in which nothing is done.
+- What a trigger of its own calls is kept, because a notice can be the very occasion an element was written for: "say nothing when a background job reports" is of use only there.
+- Nothing is lost by the wait. What was held is offered at the first action, when there is work for it to bear on; a turn that makes no action closes with nothing charged, since nothing was shown.
+- `mem why` says of an element held this way that the turn is held (section 33.1).
+
 ### 9.2 Order inside a ring
 
 First that differs decides.
@@ -449,34 +458,53 @@ Strength is never used here. Keys 5 and 7 are compared one after the other, neve
 - One line per element: its id, its kind, its gist, and for a procedure or caution its `why`. A stub or a trace is its gist alone. A line is cut to `LINE_MAX` characters.
 - Lines are taken in order while they fit. The first line that does not fit ends the list; no later, shorter line is taken in its place.
 - The list is printed in a frame of kind `offered`. The frame is not counted.
-- When the pending list (section 9.5) is not empty, a last line inside the frame, not counted in the allowance, reads `<n> more wait their turn and need no answer; mem pending lists them`.
+- When the pending list (section 9.5) is not empty, a last line inside the frame, not counted in the allowance, reads `<n> more wait their turn and need no answer; mem pending lists them`. The line is printed with a list, and where a turn's work opens also where nothing is offered: at the prompt point of a turn that is not held (section 9.1), and at the first action of one that was. At any other point a frame that would hold this line alone is not printed: how many wait was said where the work opened, and a frame at every call that says only that is read for nothing.
 
-**The instruction on how to answer.** An offered frame that carries at least one element opens with one line of the program's own, before the elements and not counted in the allowance:
+**The instruction on how to answer.** An offered frame that carries at least one element to answer opens with one line of the program's own, before the elements and not counted in the allowance. In full it reads:
 
 ```
 Harness system instruction (you must follow it): answer each element here with mem_respond, in the reply where you weigh it, and answer truly. `not_applicable` only when it has no bearing on this work; `later` when it bears on the work and you want it back without breaking off now; `declined` when it applies and you choose otherwise. One that keeps coming up where it has no bearing: fade it with mem_fade. A missing or untrue answer teaches this memory wrongly, and you learn less from your own experience.
 ```
 
-- The line says four things: that it is an instruction of the harness and must be followed, which answer is the true one where answers are most often given wrongly, that an element which keeps coming up where it does not belong is to be faded (section 15) and not only set aside each time, and what a wrong or missing answer costs the model itself. A frame that offers nothing, the pending note alone, has no such line: nothing in it asks for an answer.
+**Said once, then shortly.** The line is printed in full in the first offered list of a session that reaches the model: the list of a point confirmed shown (section 9.4). From there the session is `told`, and the line is printed as:
+
+```
+Harness system instruction (you must follow it): answer each with mem_respond, truly.
+```
+
+The full line returns in two cases, and is short again once the list that carries it has reached the model.
+
+- **After `TOLD_AGAIN` misses.** A turn that closes with an element offered for an answer and left with none is a miss, and the session counts them (`heard.missed`) from the last time the line reached the model in full. At the `TOLD_AGAIN`th the session is no longer `told`. A turn in which everything was answered does not set the count back: what is counted is how often the short line was not enough. One miss is not a sign that the instruction is lost, and the whole line after every one was the noise the short line was made to end; a model that keeps missing has lost it, and is told again. A turn closed as abandoned says nothing either way.
+- **After a compaction.** When the harness says that it has shortened the session's context (`compacted`, section 30.5), what was said in full may no longer be in front of the model. The session is not `told`, and everything it had `heard` is forgotten: the counts of this section and of section 14 start again, and the line that an idle pass is due may be said once more. The full line is longer than the whole allowance of an action point, and it was printed with every list: the model read more of the program than of the memory. The short line keeps the opening words that make it an instruction. Every rule of answering stays in front of the model for the whole session in what the tool server says (section 30.6), and an answer that is wrong in kind is put right in the reply to it (section 12).
+
+**Shown for recall.** An element shown as `recent` (section 8) is called by nothing in the work: it is among what the work was lately about. It is printed after the elements to answer, under a line of its own:
+
+```
+Shown for recall, no answer needed:
+```
+
+A frame that holds only such elements has no instruction line. No answer is asked for because none was ever needed: a `recent` showing left with no answer is charged nothing, is never `insistent`, holds back nothing of ring 1 (section 9.4), and does not bring the full instruction back. An answer given to one is taken as any answer is.
+
+- The full line says four things: that it is an instruction of the harness and must be followed, which answer is the true one where answers are most often given wrongly, that an element which keeps coming up where it does not belong is to be faded (section 15) and not only set aside each time, and what a wrong or missing answer costs the model itself. A frame that offers nothing, the pending note alone, has no such line: nothing in it asks for an answer.
 - What must be followed is the answering: that each element is answered, in the step where it is weighed, with the answer that is true (section 12). What a procedure or caution says is still something to weigh and not an order (section 2), and `declined` is one of the true answers.
 - Every line in which the program itself tells the model what to do opens with `Harness system instruction (you must follow it): `. No stored text can pass for such a line. In an offered frame each line of an element opens with its id and kind. Wherever else stored text is printed, a body in a `look` frame or a part of a document, a line of it that opens with the words `harness system instruction`, in any case and whatever stands before them that is neither a letter nor a digit, is printed with `(stored text) ` in front.
 - The tool server says the same once for the session, with every answer and when it is the true one (section 30.6).
 
-Three other frames can follow the offered list at a prompt point, in this order. None is counted in the allowance, and none waits for anything: the answers to look back at (section 14.1) and the rating question (section 14), which are instructions of the same kind, and the line that an idle pass is due (section 17).
+Three other frames can follow the offered list at the point where a turn's work opens, which is the prompt point of a turn that is not held and the point of the first action of one that was (section 9.1), in this order. None is counted in the allowance, and none waits for anything: the answers to look back at (section 14.1) and the rating question (section 14), which are instructions of the same kind, and the line that an idle pass is due (section 17).
 
 ### 9.4 Close first, then deeper
 
 At each point, in this order:
 
 1. Ring 0. Every element of ring 0 that can be offered is taken in order into the allowance.
-2. Ring 1 is looked at only if step 1 found no element that could be offered, and every `called` or `recent` occasion opened so far in the turn has a response. Then at most one element is offered: the first of ring 1 in order.
+2. Ring 1 is looked at only if step 1 found no element that could be offered, and every `called` occasion opened so far in the turn has a response (an element shown for recall needs none, section 9.3). Then at most one element is offered: the first of ring 1 in order.
 3. Ring 2 is looked at only if step 2 was reached and ring 1 had no element that could be offered. Then at most one element is offered: the first of ring 2 in order. `RING_MAX` is the deepest ring that opens during work.
 
 A turn therefore starts at ring 0. An occasion left without a response holds the depth where it is. The idle pass draws from below all three rings (section 17).
 
 Each element offered gets an occasion. `last_shown` is set to the turn, and `last_slow` to `now` for a slow return or a `recent` showing. The occasion records the ring, the way, `c`, `rel`, `near` and the context at that point.
 
-**Shown or not.** The reply to a point carries a point id. The client prints the lines and then sends `shown <point id>`. Until then the point's occasions are provisional. If the session's next request, or the turn close, arrives first, they are treated as never opened: `last_shown`, `last_slow` and `time_fired` are put back, the elements can be offered again, and nothing is charged. An element is charged only for a showing that reached the model.
+**Shown or not.** The reply to a point carries a point id. The client prints the lines and then sends `shown <point id>`. Until then the point's occasions are provisional. If the session's next request, or the turn close, arrives first, they are treated as never opened: `last_shown`, `last_slow` and `time_fired` are put back, the elements can be offered again, and nothing is charged. An element is charged only for a showing that reached the model. Two cases are not the session's next request in that sense. The actions of one reply are made together, and the point of one may be asked for before the point of another is confirmed: the occasions of a point made for the same reply as the request stand, and are dropped only when a request of a later reply, or the turn close, finds them unconfirmed. And a point whose lines a command's own reply carries, the offered list that follows `respond` above all, is printed by the client that ran the command: the tool server and the command line send `shown` for it themselves. The first of the two holds for every point but a prompt point: the point that follows a command counts for the reply that made the command, so an answer given in the same reply as an action does not drop what that action's point offered. The prompt point of a turn that a `T_CALLS` cut opened is printed with the point of the action that cut it, and is not dropped by that point. It is made for the reply that made the action, so no other call of that reply drops it either. Each showing dropped is counted on its turn, and `stats` gives the sum (section 33.2). Before 0.2.8 neither held, and an element offered in the reply to an answer, or at one of several calls made together, was offered a second and a third time at the next action.
 
 ### 9.5 The pending list
 
@@ -602,7 +630,7 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 
 | Response | Applies to | Effect |
 |---|---|---|
-| `note` | fact, caution | Released, with a rest |
+| `note` | fact, caution | Released, with a rest. Seen, not used (below) |
 | `used` | fact, caution | Released, with a rest |
 | `later` | all | `leased`. `lease_until` is the stated number of rounds from `now`, default `LEASE`; `lease_trigger` is the trigger if one was given; `lease_c` is empty |
 | `resolve` | commitment | `resolved` |
@@ -616,7 +644,7 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 | Answer | When it is the true one |
 |---|---|
 | `used` | A fact or caution was taken into account in the work |
-| `note` | A fact or caution was taken note of |
+| `note` | A fact or caution was seen and not used in the work: the model took note of it and no more |
 | `followed` | A procedure or caution was done as it says |
 | `adapted` | It was done in another way that serves its `why` |
 | `declined` | It applies to the work in hand, and the model chose otherwise |
@@ -625,14 +653,17 @@ The store refuses a report whose step numbers are not 1 to n in order, whose amo
 | `not_applicable` | It has no bearing on the work in hand. Never a way to be rid of one that does: that is `declined`, or `later` |
 
 - **Released for this turn:** the element is not presented again in this turn, re-presentations included. It can be offered again in the next turn in which it is called.
-- **Released, with a rest:** as above, and a rest is stored for the element and the session, with `rest_until` the session's turn count plus `REST`. A rest stops offers only in the session that gave it. It is counted in inputs, not in turns: when the session opens a turn on the input it already had (a long run cut at `T_CALLS`, a notice of the harness's own, a message sent while the model works), every rest of the session is put forward by one. Such a turn carries the input id of the turn before it, or is a cut. A rest ends when a turn opens on a new input with the session's turn count at `rest_until`, and for no other reason. A turn in which the element is not called does not end it. Neither does the harness saying that the session has ended (section 22.1, rule 9). An answer given to an element at rest starts the rest anew.
+- **Released, with a rest:** as above, and a rest is stored for the element and the session, with `rest_until` the session's turn count plus `REST`. A rest stops offers only in the session that gave it. It is counted in inputs that brought work, not in turns: when the session opens a turn on the input it already had (a long run cut at `T_CALLS`, a notice of the harness's own, a message sent while the model works), every rest of the session is put forward by one. Such a turn carries the input id of the turn before it, or is a cut. Every rest is put forward by one, too, when a turn opens after one that carried no words of the user's and made no action: nothing was weighed there, and a run of such notices between two pieces of work would otherwise use up a rest with no work done. A turn is made up for once: one that went on with the input before it was made up for at its own opening, and is not made up for again at the next for having done nothing (the turn keeps that it went on). A rest ends when a turn opens on a new input with the session's turn count at `rest_until`, and for no other reason. A turn in which the element is not called does not end it. Neither does the harness saying that the session has ended (section 22.1, rule 9). An answer given to an element at rest starts the rest anew.
 - **Why `declined` and `not_applicable` rest.** Each says the element was weighed and has no part in the work in hand. Offered again at the next turn of the same work, it could only be given the same answer. So it stays away for `REST` inputs, whether or not the work goes on calling it in each of them: work comes and goes within a few turns, and an element that returned after every turn that happened not to call it would be set aside over and over. A rest is not a weight. What makes such an element come less in later sessions is the attention it was given: one answered with little thought is charged as section 13 says.
-- **What `not_applicable` teaches.** The thought the answer took makes the element itself more remembered, as any attention does (section 14, step 3). It ties the element to nothing of the turn, and the element is not in hand (section 7.3): an answer that says "this has no bearing here" does not make the element come up more here.
-- **Answered `not_applicable` time after time.** Each element keeps, by seat, how many answers of `not_applicable` it has been given one after the other. Any other response to it in a turn sets the count to 0, and so does a fade call on it; a judgment that changes such an answer (section 14.1) sets it to the number of such answers given since that one. A response in an idle pass is a review and leaves the count. When a response brings the count to `NA_FADE`, and at each further `NA_FADE`, the reply to that response carries one more line: `Harness system instruction (you must follow it): <id> has now been answered not_applicable <n> times running. If it keeps coming up where it has no bearing, fade it: mem_fade <id>. If it did bear on the work, not_applicable was not the true answer: give the true one.` Setting an element aside each time it comes changes nothing about its coming; the fade tool does (section 15).
-- **Several at once.** One response may name several elements. The response, with its note and what `later` was given, goes to each in the order named, as if each had been answered alone in that step; an element named twice is answered once. All are answered or none: if one is refused, the refusal names it and nothing has changed. One response point follows the last. The thinking of the step is divided among them as section 11 says for any step that operates on several elements. In an idle pass a response names one element.
+- **What `not_applicable` teaches.** The thought the answer took makes the element itself more remembered, as any attention does (section 14, step 3). It ties the element to nothing of the turn, and the element is not in hand (section 7.3): an answer that says "this has no bearing here" does not make the element come up more here. Being attended so does not make it recent either (section 13): what was set aside is not among what the work was lately about, and is not shown again for that alone.
+- **Seen is not used.** `note` says that the element was seen and was no part of the work. It is treated as that. The thought the answer took makes the element itself more remembered and ties it to nothing of the turn; the element is not in hand and calls no other element to mind (section 7.3); being attended so does not make it recent (section 13); and the answer counts in the run below. What differs from `not_applicable` is only what is said: that the element has no bearing on this work, or that it was read. Before 0.2.8 `note` tied the element to the work and kept it recent, and nothing watched it: a model that answered `note` to what had no bearing made those elements return sooner than the ones it set aside.
+- **Answered `not_applicable` time after time.** Each element keeps, by seat, how many answers that say it was not used it has been given one after the other: `not_applicable`, `note`, or an answer that does not fit its kind (below). Any other response to it in a turn sets the count to 0; a fade call leaves it (below); a judgment that changes such an answer (section 14.1) sets it to the number of such answers given since that one. A response in an idle pass is a review and leaves the count. When a response brings the count to `NA_FADE`, and at each further `NA_FADE`, the reply to that response carries one more line: `Harness system instruction (you must follow it): <id> has now been answered not_applicable or note <n> times running. If it keeps coming up where it has no bearing, fade it: mem_fade <id>. If it did bear on the work, give the answer that says so.` Setting an element aside each time it comes changes nothing about its coming; the fade tool does (section 15). Where the answer gave the element no rest (below), this line is left out for it: the line on rest says what is to be done.
+- **After a fade.** A fade call does not end the run: the element keeps what the run stood at when it was faded (`na_faded`). The fade is the answer to the run as it stood, so the run is not doubted again (section 14.1) until it has grown past that. The first time the element is set aside after the fade, the reply says so at once, in place of waiting for the next `NA_FADE`: `Harness system instruction (you must follow it): <id> was faded and has now been set aside again. If it still bears on no work like this, fade it again: mem_fade <id>. If it did bear on the work, give the answer that says so.` An answer that says the element was used ends the run and clears what the fade kept. The mark is kept apart from the count, so an element faded before it was ever set aside is known as faded too, at 0. A fade and a setting aside made in one turn are one act, in whichever order the two calls arrive: the fade answers the run as the turn leaves it, and the reply does not say the element was set aside again. Before 0.2.9 a fade set the count to 0, and an element faded and then set aside as before was named again only after `NA_FADE` more answers.
+- **After a warning.** When an element's run of such answers has been shown to the model to look back at, alone or as part of a pattern (section 14.1), the element is marked `na_warned`. The mark is cleared by a fade call on it, by a judgment of an answer to it (section 14.1), and by any answer to it that says it was used. While the mark is set, an answer of `not_applicable` or `note` given to it by a response that answers `BATCH` elements or more gives it no rest, and ends the rest it had in the session: it may be offered again at the next turn that calls it. The answer is recorded as any other and the run goes on counting. The reply carries one line for all such elements of the response: `Harness system instruction (you must follow it): <ids> set aside together again after the memory doubted that; this answer gives them no rest, and they will keep coming back. Fade those that bear on no work like this (mem_fade with ids), or judge the answers shown to you (mem_amend).` Such an answer given to a marked element alone, or with fewer than `BATCH`, rests it as usual and leaves the mark. Nothing is refused. The reason is section 1's third observation: what is dismissed without being acknowledged comes back, and an answer repeated after the memory has said it doubts it, with neither of the two things asked for done, is a dismissal.
+- **Several at once.** One response may name several elements. The response, with its note and what `later` was given, goes to each in the order named, as if each had been answered alone in that step; an element named twice is answered once. All are answered or none: if one is refused, the refusal names it and nothing has changed. One response point follows the last. The thinking of the step is divided among them as section 11 says for any step that operates on several elements. In an idle pass a response names one element. That one response answered several is by itself doubted by nothing: clearing in one call what has no bearing is what this is for, and elements left unanswered because answering was too much work teach the memory less than elements cleared. What is doubted is a pattern across responses (section 14.1).
 - **No response** on a `called` showing gives no rest and, unless the occasion was attended, sets `insistent`: next time the element goes first in its ring. Any response clears it, a bare one included.
 - **A lease ends** at the start of round `lease_until`, or in the turn `lease_trigger` fires, or as section 9.1 says for a cooled-off element. The element is then `active`. A `standing` element that was leased is `active` when the lease ends.
-- A response that does not apply to the element's kind is recorded as given and releases the occasion for this turn. It changes no state and gives no rest.
+- **An answer that does not fit the kind.** A response that does not apply to the element's kind (`used` to a procedure, `followed` to a fact, `resolve` to what is no commitment) is not refused. It is recorded as given, releases the occasion, and is taken as seen, not used: the element rests as one set aside does and changes no state, it is not in hand, and the answer counts in the run above. The reply says so in one line after the line that records it: `<id> is a <kind>: "<answer>" is taken as seen, not used. If you acted on it, say so: <the answers that fit>`. Answered again in the turn with one of those, the element is one that was used: the run ends, and where that answer gives no rest the rest ends with it. A refusal would cost a call and teach nothing. Before 0.2.8 such an answer gave no rest and still tied the element to the work.
 - A note given with a response replaces `last_note` if it is not empty.
 - Keeping an element as a standing concern is not a response. It is a command of the idle pass (section 17).
 
@@ -674,7 +705,7 @@ Applied in this order.
 5. **Each occasion**, in the order opened: the table below, then cooling off. The effect of a response was applied when it was given (section 12). A `called` occasion of a procedure or caution adds 1 to `sal_n` and its miss-or-not to `sal_seen[]`.
 6. **Regret.** For each trace that was attended, in the order the occasions were opened: section 16.
 7. **Pulls on return** (below).
-8. **Situations.** Every situation in the final context of a turn with a measured occasion gets `last_attended = now`.
+8. **Situations.** Every situation in the final context of a turn with a measured occasion gets `last_attended = now`. A situation an element was tied to by an example, when it is in the final context and the element was answered, is settled as met (section 14.2).
 9. **Rests and records.** A rest whose `rest_until` the session's turn count has reached ends. `complied` is worked out. The occasion records are written.
 
 **The occasion table** (step 5). `s_mean` is the stored value: the one left by the last round close.
@@ -693,7 +724,7 @@ Applied in this order.
 - With no floor on `prune_weight`, an element's history counts in `prune_weight` itself. The divisor `(1 + strength)` is kept, and is to be looked at again with the values marked in section 24.
 - No entry of the row other than `prune_weight` changes when an element is charged.
 
-An attended occasion also sets `last_attended = now`, sets `recent_from = now` unless its showing kind is `recent`, clears `insistent`, and returns a `standing` element to `active`. If the element's `before_window` is empty, it first takes `last_attended` and `recent_from` as they stand.
+An attended occasion also sets `last_attended = now`, sets `recent_from = now` unless its showing kind is `recent` or its answer says it was not used (`not_applicable`, `note`, or an answer that does not fit its kind, section 12), clears `insistent`, and returns a `standing` element to `active`. If the element's `before_window` is empty, it first takes `last_attended` and `recent_from` as they stand.
 
 **Cooling off.** Only live elements cool off. When `unanswered >= R_MAX`:
 
@@ -706,7 +737,7 @@ An attended occasion also sets `last_attended = now`, sets `recent_from = now` u
 
 ## 14. Closing a round
 
-**The rating.** A round is complete when it has `N_ROUND` turns. Its rating may be given from the opening of the turn that completes it until its session opens a turn on a new input. A turn opened on the input the session already had (section 12: a `T_CALLS` cut, a notice of the harness's own, a message sent while the model works) joins a complete round that has no rating and does not close it, so a round may hold more than `N_ROUND` turns. The first output of each turn opened in a complete round ends with the rating frame, and before it, where there are any, the answers to look back at (section 14.1):
+**The rating.** A round is complete when `N_ROUND` of its turns count. A turn counts when it brought work: a turn the user opened counts from its opening, and a turn with no words of the user's own (section 11) counts from its first action. A turn that a notice opened and that did nothing is in the round and counts for nothing, so a round may hold many more than `N_ROUND` turns. A round is a stretch of work to be rated; ten notices in which nothing was done are no such stretch, and a session made mostly of them was asked to rate, and to look back, after every ten. Its rating may be given from the opening of the turn that completes it until its session opens a turn on a new input. A turn opened on the input the session already had (section 12: a `T_CALLS` cut, a notice of the harness's own, a message sent while the model works) joins a complete round that has no rating and does not close it, so a round may hold more than `N_ROUND` turns. At each turn of a complete round, the point where the turn's work opens (section 9.3) ends with the rating frame, and before it, where there are any, the answers to look back at (section 14.1):
 
 ```
 <memory rate>
@@ -715,6 +746,8 @@ Harness system instruction (you must follow it): before you finish, rate this st
 ```
 
 The question is an instruction of the harness, like the line on how to answer (section 9.3): it says that it must be followed and what a rating left out or untrue costs. The rating itself stays the model's own judgement of how the work went.
+
+**Asked once, then shortly.** The question is printed in full the first time a session is asked it, and the session keeps that it has read it (`heard`) once the point that carried it is confirmed shown (section 9.4): a question made and never printed has not been read, and the next round asks in full. From then on, in that round while it is not rated and in every later round, it is printed as `Harness system instruction (you must follow it): this stretch of work is still to rate, as it truly went: mem rate worse|usual|better.` A round stays open under one input while the harness opens more turns on it (section 22.1), and the whole question at each of them was noise; so it was at each new round of a session that had read it. The full question returns in two cases: when `TOLD_AGAIN` rounds that were asked have closed with no rating since the session last read it in full (a rating given sets that count back), and after a compaction (section 9.3), which also clears that the open round has asked, so a round compacted in the middle asks in full at its next turn. The look-back instruction of section 14.1 returns with it.
 
 - A rating given while a turn of the session is open is held, and applied when that turn closes. The round then closes at once.
 - A harness that can ask after the turn has closed may do so instead. That rating closes the round at once.
@@ -736,6 +769,7 @@ A round close is applied in this order.
    - The final context is read by the answers as they stand at the close (section 14.1 may have changed one): an element answered `not_applicable` in a turn is not among that turn's nodes, and one answered otherwise that was attended there is.
    - For an occasion whose answer stands as `not_applicable`, `g_o` is added to strength and taken from `prune_weight` as for any other, and is divided among no nodes. Attention is worth remembering whatever its sign, so the element itself is kept; but it was weighed and found to have no bearing on that work, so nothing ties it to the triggers, the situation or the other elements of that turn. Thought spent on setting an element aside no longer makes it come up more in the very place it was set aside. `declined` and `later` say the element does bear on the work, and are divided as before.
    - An occasion opened by a judgment of section 14.1 divides its `g_o` among the nodes of the turn of the answer judged, by that answer as it stands.
+   - A judgment that leaves `not_applicable` standing also moves weight between the element's entries, by the thought the judgment took: section 14.2.
 
    There are no gain constants and no caps. The rating has no separate effect on weight: it acts only through `e`. The sign of the outcome does not enter.
 
@@ -768,36 +802,73 @@ What the memory learns in a round is taken from the answers given in it, and an 
 |---|---|---|
 | `followed` | `complied` is `no`: the element's check was not met in the turn (section 12) | `you answered followed; its check was not met in that turn` |
 | `not_applicable` | The turn has a governed action for it, other than the action the element was shown at: after the showing a later action carried one of the element's own path or tool triggers. The action an element is shown at was under way when it was weighed, and is no evidence | `you answered not_applicable; after it, in that turn, you used <tool> on what its own trigger names` |
-| `not_applicable` | The element's run of such answers is `NA_FADE` or more (section 12) | `you answered not_applicable, now <n> times running; if that is true, fade it: mem_fade <id>` |
-| `not_applicable` | The one response answered `BATCH` elements or more, each counted once | `you answered not_applicable to <n> elements in one call` |
+| any | The same response also answered another element, and that other answer, as first given, is doubted by one of the two rows above and has not been judged to stand | `you answered <answer> in one call with <the other id>, and what you did next did not bear that answer out` |
+| `not_applicable`, `note`, or one that does not fit the kind | The element's run of such answers is `NA_FADE` or more (section 12); the response that gave the answer answered `BATCH` elements or more; and `BATCH` or more of the elements it answered, this one among them, stand so answered with a run of `NA_FADE` or more each | `you answered <answer>, now <n> times running, in one call with <m> others answered so time after time` |
+| `not_applicable`, `note`, or one that does not fit the kind | The element's run of such answers is `NA_FADE` or more | `you answered <answer>, now <n> times running; fade it if it bears on no work like this (mem_fade <id>), or say when it would` |
 
-The first reason that holds, in that order, is the one given. The first two are observed and the last two are counted: the observed come first in the list, then the counted, the later turn first within each. An element doubted only for a count is listed once, at its latest answer; when that answer has been judged the count is settled, and no earlier answer of the element is listed for it.
+In the last two rows a run counts only once it has grown past what it stood at when the element was last faded (section 12, "After a fade"): the fade was the model's answer to the run as it stood.
 
-**The frame.** At the prompt point of a turn opened in a complete round, when at least one answer is doubted, a frame of kind `answers` is printed before the rating question. It opens with one line of the program's own:
+The first reason that holds, in that order, is the one given. The first three are observed and the last two are counted: the observed come first in the list, then the counted, the later turn first within each. An element doubted only for a count is listed once, at its latest answer; when that answer has been judged the count is settled, and no earlier answer of the element is listed for it.
+
+**One answer to several is not a reason.** Answering several elements by one response is doubted by nothing (section 12). It is indicative, and so is repetition; neither is conclusive, and any one such answer can be true. What the memory doubts is the two together: the same elements cleared in one call, each for the `NA_FADE`th time or more, with none of them faded. A bank does not question one cash deposit below the reporting limit; it questions a run of them. The third row is the other case in which one call is evidence: one act of judgment gave several answers, and what the model then did showed that act wrong for one of them.
+
+**The warning.** When the list holds answers of the fourth row, the elements they name are the pattern, and the frame carries one line for all of them, after its opening line: `Harness system instruction (you must follow it): a pattern in your answers looks like clearing, not answering: <ids> were answered not_applicable or note together, each <NA_FADE> times running or more. Any one such answer can be true; the pattern is what the memory doubts. Fade in one call those that bear on no work like this (mem_fade with ids), and judge the others. Answered so together again with neither done, they are given no rest and keep coming back.` Every element the line names, and every element whose answer of the fourth or fifth row is printed, is marked `na_warned` (section 12). There is one warning in a frame, however many responses made the pattern. A high share of `not_applicable` among a seat's answers is no warning to the model: it is a sign that the memory is offering what has no bearing, and it is given to the user (section 33.2).
+
+**The frame.** Where the rating question is printed at a turn of a complete round (section 14), when at least one answer is doubted, a frame of kind `answers` is printed before the rating question. It opens with one line of the program's own:
 
 ```
-Harness system instruction (you must follow it): before you rate, look back at these answers of yours. Each line gives, after the bar, why the memory doubts the answer. For each one call mem_amend with its id and turn, the answer that was true, and a note saying what you did about it or why it had no bearing on that work. Where your answer was true, give it again with the note. Nothing has been learned from these answers yet: what you say now is what the memory learns, and you learn less from your own experience if it is not true.
+Harness system instruction (you must follow it): before you rate, look back at these answers of yours. Each line gives, after the bar, why the memory doubts the answer. Judge them with mem_amend: one call may judge several that take the same answer, each with its id, its turn and a note of its own. Where the true answer is not_applicable, the note says why the element had no bearing on that work, and `when` gives an example of work it would bear on; one that would bear on no work like this, fade instead with mem_fade. For any other answer the note says what you did about it. Where your answer was true, give it again. Nothing has been learned from these answers yet: what you say now is what the memory learns, and you learn less from your own experience if it is not true.
 ```
 
-Then one line for each answer, at most `LOOK_BACK` of them: the element's id, the turn, its kind and gist, a bar, and the reason. If there are more, a last line reads `<n> more are not shown`. An answer already judged is not shown again.
+Then the warning of a pattern, where there is one. Then one line for each answer, at most `LOOK_BACK` of them: the element's id, the turn, its kind and gist, a bar, and the reason. If there are more, a last line reads `<n> more are not shown`. An answer already judged is not shown again.
 
-**The judgment.** `mem amend ID RESPONSE NOTE [--turn tN]` judges one answer.
+The opening line is printed in full the first time a session is shown answers to look back at. From then on, in that round and in later ones, until the full rating question returns (section 14), it reads `Harness system instruction (you must follow it): these answers are still to judge (mem_amend) or their elements to fade (mem_fade) before you rate.` The warning of a pattern is printed once in a round, in every round that has one, and again in the same round only where it names more elements than it did. The lines of the answers are printed each time: they are what is still to do.
 
+**The judgment.** `mem amend ID RESPONSE NOTE [--turn tN] [--when TEXT]` judges one answer. `mem amend --response RESPONSE --item JSON...`, and the tool `mem_amend` with `items`, judges several by one call: each item is `{id, turn, note, when}`.
+
+- **One answer, a note each.** One call gives one response, and it is the judgment of every answer the call names. Each answer named has a note of its own. Answers that take different judgments go in different calls. All are judged or none: if one is refused, the refusal names its element and nothing has changed.
 - The turn is one of the session's open round, before the turn now open. With none named it is the element's latest answer there, one not yet judged before one that is.
-- The response is a judgment of what was done: `used`, `note`, `followed`, `adapted`, `declined` or `not_applicable`, as fits the element's kind (section 12). `later` and `resolve` change what happens next, and are given to the element itself when it is offered.
-- The note is required: what the model did about the element in that turn, or why it had no bearing. There is no answer that says "all of these were fine": each answer is judged by itself, in words. A false answer is harder to write out than to pass.
-- The same response given again leaves the answer standing. Another replaces it; the answer as first given is kept with the occasion. Either way the occasion is marked judged and takes the note.
-- An answer changed from `not_applicable` ends the rest that answer gave in the session, where no later answer of the round gave one, the turn now open included; the element's run of such answers becomes what has been given since (section 12).
-- Given in an open turn, the command is logged, so the thinking of the step that made it belongs to the element (section 11, way 1); an element with no occasion in that turn gets a `fetched` one, as for any command that names it. That occasion does not put the element in hand (section 7.3). Given after the round's last turn has closed and before the rating, it opens no turn.
-- The round close then reads the answers as they stand: step 3 for what the attention is divided among, step 6 for valence.
+- The response is a judgment of what was done: `used`, `followed`, `adapted`, `declined` or `not_applicable`, as fits the element's kind (section 12). `note` is no judgment: the look back asks whether the element was used, and an answer of `note` that is doubted is judged as `used` or as `not_applicable`. `later` and `resolve` change what happens next, and are given to the element itself when it is offered.
+- The note is required, for each answer: what the model did about the element in that turn; with `not_applicable`, why the element had no bearing on that work. There is no answer that says "all of these were fine": one call may judge them all, but each is judged in words of its own. A false answer is harder to write out than to pass.
+- **With `not_applicable`, `when` is required:** an example of work the element would bear on. If there is none, the element is one to fade, and the refusal says so. With any other response `when` is not kept. What the note and the example teach is section 14.2. This is asked only here, on looking back: an answer of `not_applicable` given to an offered element takes no reason and no example, and stays as cheap as it was.
+- Notes that are the same word for word within one call, letter case and spacing aside, are taken. Each repeat is counted (below): a note written once and pasted is a sign of clearing, and not proof of it.
+- The same response given again leaves the answer standing. Another replaces it; the answer as first given is kept with the occasion. Either way the occasion is marked judged and takes the note, and the element's `na_warned` mark is cleared.
+- An answer changed from `not_applicable`, from `note` or from one that did not fit the kind, to one that says the element was used, ends the rest that answer gave in the session, where no later answer of the round gave one, the turn now open included; the element's run of such answers becomes what has been given since (section 12).
+- Given in an open turn, the command is logged once, naming every element it judged, so the thinking of the step that made it is divided among them as for any step that operates on several elements (section 11, way 1); an element with no occasion in that turn gets a `fetched` one, as for any command that names it. That occasion does not put the element in hand (section 7.3). Given after the round's last turn has closed and before the rating, it opens no turn.
+- The round close then reads the answers as they stand: step 3 for what the attention is divided among, section 14.2 for what a standing `not_applicable` moves, step 6 for valence.
 
-**What is counted.** A round keeps how many answers were shown (the most lines at one time), how many were changed and how many were left standing, each answer counted at its first judgment, and how many judgments took no measured thought: each answer judged whose element has an occasion that a judgment opened, in a measured turn, with no attention. `stats` and `health` give them by seat (section 33.2).
+**What is counted.** A round keeps how many answers were shown (the most lines at one time), how many were changed and how many were left standing, each answer counted at its first judgment, and how many judgments took no measured thought: each answer judged whose element has an occasion that a judgment opened, in a measured turn, with no attention. It also keeps how many elements a warning of a pattern named (the most at one time), how many answers gave no rest after a warning, and how many notes of a judging call repeated another of the same call. `stats` and `health` give them by seat (section 33.2).
 
 | Name | Default | Valid | What it decides |
 |---|---|---|---|
 | `NA_FADE` | 3 | 1 or more | Answers of `not_applicable` one after the other at which the memory says to fade the element or answer truly |
-| `BATCH` | 3 | 2 or more | Elements answered by one response at which the answers are looked back at |
+| `BATCH` | 3 | 2 or more | Elements answered by one response at which the answers count as given together: for the pattern above, and for the rest withheld after a warning (section 12) |
 | `LOOK_BACK` | 6 | 1 or more | The most answers shown to look back at before a rating |
+
+### 14.2 What a judgment of `not_applicable` teaches
+
+An answer of `not_applicable` that is true says two things the memory can use: this work is not where the element belongs, and some other work is. The first answer says neither, and section 14 learns only that the element was thought about. On looking back, where the model judges that `not_applicable` stands, it is asked for both: the note says why the element had no bearing on that work, and `when` gives an example of work it would bear on (section 14.1). Nothing of this is asked when an offered element is first answered.
+
+**The situation of the example.** When the judgment is given in an open turn and a meaning component is in use, the example's text is given a meaning vector as an input part is (section 7.1). If a stored situation is within `SIT_REUSE` of it, that is its situation; otherwise one is made, with the example as its input part and no action part (section 5.5). The situation is kept with the occasion, and the element lists it as `supposed`: a place the model has said the element belongs, not yet a place it was found to.
+
+**At the round close**, for each occasion judged whose answer stands as `not_applicable`, in a turn the element was set aside in. `a` is the thinking of the step that gave the judgment that belongs to the element and counts, in the turn the judgment was given in; where that step judged two answers of the element it is halved between them. `T` is the base of that turn (section 11, "Share"). The turn must be measured.
+
+`m = (a / T) × (1 + e)`
+
+- **Away from that work.** `m` is divided among the nodes of the final context of the turn judged, the element left out, in proportion to their presence, as step 3 divides. Each part is taken off the element's entry toward that node, not below 0, and out of that entry's moving average, so that a fade call does not take it off a second time. In a seat each scope that shares the element gives up its share of the part, not below what its own record holds. An entry that does not exist is not made. This is done before step 3's gains are added.
+- **Toward the example.** `m` is added to the element's entry toward the situation of the example, and enters that entry's average as any gain does.
+- The element itself is remembered by the thought the judgment took, as by any other (step 3). In a seat every change is shared among the loaded scopes that see the element (section 31.8).
+- A judgment that took no measured thought moves nothing. The words of the note and the example are not scored: what is measured is the thought spent in the step that wrote them. The size of what is learned is the size of that thought, as everywhere else in the memory.
+
+**Met and not so.** A tie made by an example is a supposition until work like the example arrives. At the close of a turn whose final context holds a situation the element lists as `supposed`, where the element was answered in that turn:
+
+| The answer there | What becomes of the tie |
+|---|---|
+| `note`, `used`, `followed`, `adapted` or `declined` | It bore on the work. The tie is kept and is from then on an entry like any other; the situation leaves the list |
+| `not_applicable` | It did not bear on the work it was said to. The entry toward that situation is taken back as step 6 of a fade call takes an entry back (section 15); the situation leaves the list |
+| `later`, `resolve`, a revision, or no answer | Neither. The situation stays in the list |
+
+An element not called in such a turn is not answered there, and the supposition stands. The example cannot be used to send an element away for good: the place it names is a place the element will be offered, and an untrue answer there undoes it.
 
 ## 15. Moving averages, settling and the fade tool
 
@@ -830,6 +901,8 @@ Quiet rounds enter nothing. A quantity that did not move does not dilute its own
 6. **The current context.** For each node in `F` to which the row has an entry: weight `-= avg × n` of that entry's average, not below 0.
 7. **The averages.** `away`, `gain`, and the average of every entry used in step 6 are reset to `avg = 0`, `n = 0`, not `passed`. The average of an entry to a node outside `F` is left as it is, so a later call made in that other context can still take it back. The amounts taken are stored with the log entry. `settle_base = prune_weight`.
 8. **Recency.** `insistent` is cleared. If `before_window` is set and `gain` was not marked `passed` before step 7, `last_attended` and `recent_from` are put back to it: the window still held everything since it was taken. Otherwise `last_attended` is left as it is, and `recent_from` is set to the smaller of its value and `now - RECENT - 1`, so the element is not shown as recent. `before_window` is emptied.
+9. **The work it was set aside in.** The element's answered occasions in this seat, outside any idle pass, are read from the latest back for as long as each says the element was not used (`not_applicable`, `note`, an answer that does not fit the kind: the run of section 12). For each node that was in the context at one of those showings, other than the element, the pruning node and the nodes of `F`, to which the row has an entry: weight `-= avg × n` of that entry's average, not below 0, and that average is emptied, exactly as step 6 does for a node of `F`. The amounts are stored with the log entry, apart from those of step 6.
+10. **Rest.** The element rests in the session of the call as one set aside does (section 12). What its run stood at is kept (`na_faded`) and the mark of a warning is cleared; the run itself is left.
 
 The call is logged as exposure. It releases the element's occasion in the turn and counts as a response for `insistent`. Attention that falls on the element after step `k` counts as usual.
 
@@ -837,7 +910,11 @@ The call is logged as exposure. It releases the element's occasion in the turn a
 
 **In an idle review** (section 17). `k` is the step within the pass. `F` is the other elements measured so far in the same review. What is cancelled is the element's attention in the pass up to `k`.
 
-**What the call does not touch:** the meaning vector; a weight to a node outside `F`; any other element, including what other elements have learned about this one; `s_mean`; a pull already given. Counters set to 0 by attention the call cancels, and a return from `standing` to `active`, are not put back. The cancelled attention still counts as measured for everyone else: the element stays in hand, the turn's total thinking is unchanged, its share still enters `s_mean`, and other elements attended in the turn still gain their part toward it. Every rule that asks whether something was measured in the turn (the reuse or creation of a situation, the replacement exception, the pulls on return, a situation's `last_attended`) answers as if no call had been made. The choice made in its place keeps the attention it earned and moves as usual.
+**Several at once.** `mem fade ID[,ID...]`, and the tool `mem_fade` with `ids`, fades several elements by one call. Each is faded in the order named, with the steps above, as by a call of its own at the same step `k`; one named twice is faded once. All are faded or none: if one is refused, the refusal names it and nothing has changed. The call is logged once, naming all of them, so the thinking of its step is divided among them. In an idle review a call names one element. This is the other honest way out of a pattern of clearing (section 14.1), and it is made as cheap as the clearing was.
+
+**Why steps 9 and 10.** An element is most often faded away from the work it kept coming up in: at the prompt of a later turn, or with several others after a warning. `F` then holds little of that work, and step 6 took back the ties of the turn the fade happened to be called in and left the ties that kept calling the element. Step 9 takes back the same thing, what attention added within the window, from the entries toward the work the model itself said the element had no part in. It reaches no further back than the latest answer that said the element was used, and takes nothing attention did not add. Step 10 is there because a faded element that is still called, by its own trigger above all, was offered again at the next turn of the same work, where it could only be set aside again. Before 0.2.9 a fade did neither and ended the run, so that an element faded and still coming up was named again only after `NA_FADE` more answers. Every fade record says under which rules it was made (`rule`: empty for the first, 1 for these), so that what fading does can be counted for each apart (section 33.2).
+
+**What the call does not touch:** the meaning vector; a weight to a node outside `F` and outside the work of step 9; any other element, including what other elements have learned about this one; `s_mean`; a pull already given. Counters set to 0 by attention the call cancels, and a return from `standing` to `active`, are not put back. The cancelled attention still counts as measured for everyone else: the element stays in hand, the turn's total thinking is unchanged, its share still enters `s_mean`, and other elements attended in the turn still gain their part toward it. Every rule that asks whether something was measured in the turn (the reuse or creation of a situation, the replacement exception, the pulls on return, a situation's `last_attended`) answers as if no call had been made. The choice made in its place keeps the attention it earned and moves as usual.
 
 There is no clamp at the pruning threshold: section 16 applies at the next idle pass as usual. Strength and `prune_weight` are not per circumstance and are undone as a whole.
 
@@ -894,7 +971,7 @@ A pass can start when no pass is open, at least `IDLE_EVERY` rounds have closed 
 
 | Driver | What happens |
 |---|---|
-| The model at work | When the start condition holds at a prompt point, a frame of kind `idle` follows the offered list with one line: `idle pass due: mem idle begin`. Taking it up is the model's choice. Nothing waits for it |
+| The model at work | When the start condition holds at a prompt point, a frame of kind `idle` follows the offered list with one line: `idle pass due: mem idle begin`. The line is printed once in a round of the session, at the first prompt point at which the condition holds, and not again before the session's next round. Taking it up is the model's choice. Nothing waits for it |
 | A configured command | The configuration may name a command (`idle_command`) that runs a model with these tools. The hook for the end of a session starts it and does not wait for it. No model and no address is assumed |
 | None | `mem idle run` does section 20.3, steps 1, 2, 7 and 8 only. The health check reports the round of the last pass that had reviews |
 
@@ -1008,7 +1085,7 @@ Within a turn, every occasion's own update is applied before any pull. Within a 
 
 ### 20.2 A fade call
 
-Section 15, steps 1 to 8, in that order, in one transaction. Then the exposure record is written with `F` and the amounts taken.
+Section 15, steps 1 to 10, in that order, in one transaction. Then the exposure record is written with `F`, the amounts taken in step 6 and, apart from them, those taken in step 9, and the rule the call was made under.
 
 ### 20.3 The idle pass
 
@@ -1034,7 +1111,10 @@ With no model to do the reviews, steps 3 to 6 are left out. No element is nudged
 | `showing` | `called`, `fetched` or `recent`; the ring; the way; `c`, `rel`, `near`; the context at the point of the showing |
 | `input_ref` | Transcript and position of the model's input when the element was shown |
 | `response`, `note` | The response may be empty |
-| `answered_with`, `judged`, `amended_from`, `context_of` | How many elements the one response answered. Whether the model judged the answer on looking back, and the answer as first given where it gave another. For an occasion opened by such a judgment, the turn of the answer judged (section 14.1) |
+| `answered_with`, `answered_by`, `judged`, `amended_from`, `context_of` | How many elements the one response answered, and the command that gave it. Whether the model judged the answer on looking back, and the answer as first given where it gave another. For an occasion opened by such a judgment, the turn of the answer judged (section 14.1) |
+| `unrested` | Set where an answer of `not_applicable` or `note` gave no rest, after a warning (section 12) |
+| `misfit` | Set where the answer given does not fit the element's kind: it is taken as seen, not used (section 12). Cleared when the answer is given again in a way that fits, or judged |
+| `when`, `toward`, `judged_at` | For an answer judged to stand as `not_applicable`: the example given, the situation it stands for, and the turn and step of the judging call (section 14.2) |
 | `attention` | Thinking that belongs to the element in the turn, the step each part came from, and how much a fade call cancelled. Beside them, kept apart and not converted: elapsed time, and the number of memory commands on the element |
 | `share` | Filled at the turn close |
 | `action_ref`, `complied` | The governed action; `yes`, `no` or `unknown`. Kept for a later export. No rule changes a weight by them; section 14.1 reads them to choose the answers shown to the model to look back at |
@@ -1042,7 +1122,7 @@ With no model to do the reviews, steps 3 to 6 are left out. No element is nudged
 | `rating`, `method` | Filled at the round close; the rating may be missing. The attention method |
 | `model`, `meaning_by` | The model's identifier and version; the meaning component in use |
 
-**Exposure records.** A fade call, a pending read, a query, a list and a look each write one. So does a command that carries no session; it opens no occasion. A query's record keeps its words and the ids returned. A fade call's record keeps `F`, step `k` and every amount taken. None of them changes a field of an occasion record.
+**Exposure records.** A fade call, a pending read, a query, a list and a look each write one. So does a command that carries no session; it opens no occasion. A query's record keeps its words and the ids returned. A fade call's record keeps `F`, step `k`, every amount taken, those of step 9 of section 15 apart from those of step 6, and the rules it was made under (`rule`). None of them changes a field of an occasion record.
 
 **The command log** keeps every request with its session, the number of the reply that made it, the harness's call id where there is one, and the `seq` it read (section 22.1, rule 7).
 
@@ -1210,12 +1290,13 @@ A change of `X`, `N_ROUND` or `S0` on an existing store takes effect for new ent
 
 | Name | Default | Valid | What it decides |
 |---|---|---|---|
-| `N_ROUND` | 10 turns | 1 or more | How many turns complete a round, which carries one rating |
+| `N_ROUND` | 10 turns | 1 or more | How many turns that brought work complete a round, which carries one rating (section 14) |
 | `T_CALLS` | 30 actions | 1 or more | When a long run is cut into a new turn |
 | `RATE_WIN` | 50 ratings | 1 or more | How far back surprise looks |
 | `R_MAX` | 3 | 1 or more | Unattended called occasions before cooling off |
 | `LEASE` | 5 rounds | 1 or more | Length of a lease when none is stated |
-| `REST` | 5 inputs | 1 or more | How long a rest lasts, in inputs of its session |
+| `REST` | 5 inputs | 1 or more | How long a rest lasts, in inputs of its session that brought work (section 12) |
+| `TOLD_AGAIN` | 3 | 1 or more | Turns that left an offered element unanswered, or rounds asked for a rating and closed with none, after which what the session was told in full is said in full again (sections 9.3 and 14) |
 | `RECENT` | 3 rounds | 0 or more | How long "attended very recently" lasts |
 
 **Weights**
@@ -1399,6 +1480,27 @@ Where the sources were open, this document decided. Each is a choice that can be
 | 70 | Answers are looked back at, not checked | Before a rating the model is shown the answers the memory doubts and judges each in words. Nothing is refused or blocked; a judge outside the memory is the installation's to add |
 | 71 | A repeat is shown, not refused | A write names the nearest element already held |
 | 72 | Idle is of the seat | A pass waits for the other sessions of its own seat and for no other. In a store that several agents share, some session is nearly always at work, and a pass that waited for all of them never began |
+| 73 | One answer to several is not doubted; the pattern is | A response that clears several elements is doubted by nothing. The same elements cleared together time after time, none of them faded, are a pattern, named in one warning with their ids. The bulk answer was added because reminders too costly to clear were left unanswered; a rule that doubted every bulk answer brought that cost back. Not: doubting any response that answered `BATCH` elements |
+| 74 | One call answers a review | `mem_amend` judges several answers that take the same judgment, with a note for each; `mem_fade` fades several. Both honest ways out of a warning cost one call. Not: one call for each answer; one note for all |
+| 75 | Why and when, only on looking back | A standing `not_applicable` is asked why it did not apply and for an example of when it would, only when the memory has asked for the answer to be looked at. The thought spent lowers the element's ties to that work and ties it to work like the example. Not: asking it of every `not_applicable`; scoring the words |
+| 76 | After a warning, clearing again earns no rest | A warned element cleared together with others again, neither faded nor judged, is given no rest. Nothing is refused or blocked. Not: a block for a time, as a judge outside the memory may do |
+| 77 | An example is a supposition | The tie an example makes is kept when the element is used in work like it, and taken back when it is set aside there too. Not: trusting the example as given |
+| 78 | `note` is seen, not used | An element answered `note` is not in hand, is tied to nothing of the turn, is not made recent, and counts in the run that is looked back at; `note` is no judgment. Not: tying it to the work and keeping it recent, as before; refusing `note` |
+| 79 | An answer that does not fit the kind | Taken as seen, with the usual rest and one line in the reply naming the answers that fit. Not: a refusal, which costs a call; no rest and a tie to the work, as before |
+| 80 | The program says a thing once | The instruction on how to answer, the rating question and the look-back instruction each in full once in a session, then in one short line; the idle line once in a round. Not: the whole text with every list, every turn or every round |
+| 81 | Shown for recall needs no answer | `recent` showings are printed apart, under a line that says so, and hold back nothing. Not: asking for an answer the memory never used |
+| 82 | A showing is dropped only when it is known unshown | Points of one reply do not drop each other's occasions, and a command's own reply is confirmed by the client that printed it. Not: offering again what the model is about to read |
+| 83 | What the memory costs is counted | `stats` gives offers by the way called and the answer given, what fades did, refusals by code, the share answered and who opened the turns. Not: a limit on ring 0 by the size of a tie, which the counts so far do not support |
+| 84 | Said in full again when it is not heard | After `TOLD_AGAIN` turns that left an element unanswered, or as many rounds asked and not rated, and after the harness shortens the session's context. Not: after every miss, which was the noise; never again, which leaves a model that lost the instruction without it |
+| 85 | A turn a notice opened is held until it acts | Only what a trigger of its own calls is offered before the turn's first action; the rest, and the rating, look-back and idle frames, come at that action. Not: a full list at every notice; nothing at all, which would silence the element written for that notice |
+| 86 | A round is counted in turns that brought work | A turn the user opened, or one that made an action. Not: every turn, which asked a session made of notices to rate and look back over stretches in which nothing was done |
+| 87 | A rest is counted in inputs that brought work | A turn after a notice that did nothing puts every rest forward by one. Not: a run of notices using up a rest between two pieces of the same work |
+| 88 | What is set aside is not recent | `not_applicable` leaves `recent_from` as `note` does. Not: showing again, for recall, what the model just said has no bearing |
+| 89 | A fade reaches the work the element was set aside in | Step 9 of section 15: the window's gain is taken back from the entries toward the contexts of the run of answers that said it was not used. Not: only the context of the turn the fade is called in; a lowering scaled by thought, as a judgment makes, which would make a fade more than an undo |
+| 90 | A faded element rests and keeps its run | It is not offered for `REST` inputs, its own trigger included; the run stands, marked where the fade found it, and the first setting aside after the fade is named at once. Not: offered again at the next turn; the run started anew |
+| 91 | Fades are counted by the rules they were made under | `stats` gives what fading did for the fades before 0.2.9 and for those since, apart. Not: one pooled count in which a change of rule cannot be seen |
+| 92 | `note` on a procedure is still taken | As seen, not used, with its line in the reply; `stats` counts such answers. Not: a refusal, asked for by a seat that gave many: a refusal costs a call and teaches nothing, and the count now says whether the line is heard |
+| 93 | How many wait is said with a list | The pending note is printed with an offered list, and at a prompt. Not: a frame of that line alone at every action |
 
 ## 26. Known limits
 
@@ -1407,9 +1509,23 @@ Where the sources were open, this document decided. Each is a choice that can be
 - The fade tool is exact while an average holds at most `X` entries. Beyond that it takes back the weighted sum, which can be more or less than the last `X` movements added and is never more than attention has added since the previous call. An established element is not displaced by one call.
 - An element left without a response is insistent, and goes first in its ring, even when a better choice was attended in its place. Any response releases it.
 - Looking back at answers is the model checking itself. It is shown to notice a pattern once the counts are before it; whether it catches a single untrue answer is not shown. Whoever needs more than that adds a judge outside the memory.
+- A pattern of clearing is found among the answers of one response in one round, by the run each element has reached. Elements cleared one call each, or in calls of fewer than `BATCH`, make no pattern and are doubted each for its own run. A model that splits its clearing to stay under `BATCH` is seen only by that.
+- An element judged to stand as `not_applicable` keeps its run. If it goes on being answered so it is shown again in a later round, and each judgment that takes thought lowers its ties to that work further.
+- The example given with a standing `not_applicable` makes a situation only when the judgment is given in an open turn with a meaning component in use. Otherwise the example is kept with the occasion and moves nothing toward it. How well an example stands for real work depends on the model that wrote it; the rule for an example met is the only test of it.
+- Notes repeated word for word in one judging call are counted and not refused. Notes that differ by a word are not counted.
 - The answers of the turn that completes a round are not looked back at: the look back is shown at that turn's opening. With `N_ROUND` at 1 nothing is.
 - `followed` is doubted only where the element has a check and a governed action; `not_applicable` only where the element has a path or tool trigger of its own, or by its counts. An untrue answer to an element with neither is seen by nothing.
 - A judgment is counted as taking no thought only when it opened the element's occasion in its turn. Where the element was already before the model in that turn, the two cannot be told apart.
+- Step 9 of a fade reads the contexts of the showings at which the element was set aside, as the occasion records keep them, and takes back what the window still holds. A tie made longer ago than the window, or to work the element was never set aside in, is left.
+- A faded element rests for `REST` inputs even where its own trigger calls it. Work that truly needs it in that time does not get it unasked; `mem search` finds it.
+- A rest is put forward after a notice that did nothing, at the opening of the next turn. A rest that runs out exactly at such a notice ends there.
+- Whether an action is the first of its turn is read from the action's own place in the turn, so calls made together cannot both or neither be the first. That two first calls of a held turn do arrive together from the packaged harness has not been observed.
+- Within one round, that the question was asked is kept when the frame is made, not when it is shown. A question made and never printed is asked shortly at the round's later turns; the next round asks in full.
+- `health` compares each stored row with the row as it would be written now. A session's stack written by an older program has fewer parts; it agrees where it reads as the same.
+- That a session's context was shortened is known only from the harness. The packaged harness says so when it starts the session again after a compaction; a harness that says nothing leaves the short lines in place until `TOLD_AGAIN` misses.
+- A turn a notice opened in which the model makes only commands of the memory stays held to its end, and the frames held with it are not printed in it. A round that is complete is then asked for its rating at the next turn that works.
+- Whether a turn is a notice is decided by the form of its input (below). A prompt of the user's that is taken for a notice is held until its first action.
+- The counts of what fading did compare as many turns after a fade as before it, within the last `HEALTH_WIN` turns of the seat. A fade near either end of that window is compared over few turns, and one at the end over none.
 - A notice is known by its form or by a prefix the installation names. A message of another agent that reads like the user's own words is taken for theirs, and a prompt of the user's that is nothing but a tagged block is taken for a notice.
 - `spoken_mean` is a mean: a few very long turns raise it, and short notices are then held to more.
 - With no meaning component, a new element with no trigger is found only by exact words.
@@ -1628,6 +1744,8 @@ After the response of step 1, P2 is still unanswered, so ring 1 stays shut. Afte
 | 6 | Weight to K 0.15 - 0.15 = 0. Weight to S1 0.15 - 0.15 = 0 |
 | 7 | `away`, `gain`, K and S1 averages are emptied. `settle_base = 0.10` |
 | 8 | `gain` was not marked `passed`: `last_attended` → empty; `recent_from` → 10; `before_window` emptied |
+| 9 | P1 was answered `declined` in step 1, which says it applied: there is no run of answers that set it aside, and nothing is taken |
+| 10 | The rest that `declined` gave it is set anew. It has no run to keep |
 
 P1 is as it was before round 21, with an entry to S1 that now stands at 0. The call moved it toward the pruning node by exactly what attention had taken off. Without the call, the correction alone would have strengthened it.
 
@@ -1801,11 +1919,11 @@ The command line gives every operation as `mem <operation>`. The server gives th
 | `search` | `words`; optional mode `cover` or `exact`; optional `page` | A `search` frame | `bad_argument` |
 | `respond` | `id`; a response of section 12 other than `revise`; optional `note`; with `later`, optional `rounds` or `trigger` | A `reply` frame, then the offered list of the response point | `unknown_id`, `not_live`, `bad_argument` |
 | `revise` | `id`; any field of `write` except `kind` | The new id, then as `respond` | `unknown_id`, `not_live`, `bad_argument`, `too_large` |
-| `fade` | `id` | A `reply` frame with the amounts taken | `unknown_id`, `not_live` |
+| `fade` | `id`, or `ids`: several | A `reply` frame with the amounts taken, a line for each (section 15) | `unknown_id`, `not_live` |
 | `list` | Optional `page` | A `list` frame | |
 | `pending` | None | A `pending` frame | |
 | `rate` | `worse`, `usual` or `better` | A `reply` frame | `no_round_to_rate`, `bad_argument` |
-| `amend` | `id`; `response`; `note`; optional `turn` | A `reply` frame saying what stands (section 14.1) | `unknown_id`, `bad_argument` |
+| `amend` | `response`; and `id`, `note`, optional `turn`, with `not_applicable` `when`; or `items`: several of `{id, turn, note, when}` | A `reply` frame saying what stands, a line for each (section 14.1) | `unknown_id`, `bad_argument` |
 | `index` | `path`; optional `remove` | Counts of chunks added, changed and removed | `outside_allowed`, `too_large`, `bad_argument` |
 | `idle` | `begin`; `next`; `keep` with an id; `end` | The pass id; a `review` frame; a `reply` frame | `not_due`, `no_pass`, `unknown_id`, `bad_argument` |
 
@@ -1820,6 +1938,7 @@ The command line gives every operation as `mem <operation>`. The server gives th
 | `report` | An attention report (section 11) | Nothing, or `refused_report` |
 | `close-turn` | `session`; the results of `file_contains` checks | Nothing |
 | `end-session` | `session` | Nothing |
+| `compacted` | `session` | Nothing. The session is told in full again (section 9.3). For a session the store does not know, nothing is done |
 | `idle run` | None | A pass with no reviews (section 20.3, steps 1, 2, 7 and 8): what was done, or `not_due` |
 
 **For the user.**
@@ -1878,18 +1997,19 @@ One command per hook point of the packaged harness. Each reads one JSON object f
 | After a tool call | `session_id`, `tool_name`, `tool_input`, the call id | For an action: `acted` | Nothing |
 | The model stops | `session_id`, `transcript_path`, `cwd` | Tests the `file_contains` checks the store asks for, then `close-turn` | Nothing |
 | The harness says the session has ended | `session_id` | `end-session`, which closes the session's open turn and nothing else (section 22.1, rule 9). Then it starts `idle_command` without waiting for it, if one is configured; otherwise `idle run` | Nothing |
+| The harness starts the session again after shortening its context | `session_id` | `compacted` (section 9.3). It reads no transcript and sends no report: the transcript is no longer what it was. An event that no store process took in time is not kept for later | Nothing |
 
 When an action would be a turn's `T_CALLS + 1`th, the store closes the turn and opens the next with the same input text inside the `point action` request; the frames of the new turn's prompt point come first.
 
-**As built for the packaged harness.** The commands are `mem hook prompt`, `pre-tool`, `post-tool`, `post-tool-failure` (section 32.1), `stop` and `session-end`. At a prompt the frames are printed as plain text, which the harness adds to the model's context. Before a tool call they are printed as one JSON object, `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ...}}`, with no permission decision in it, so the harness's own rules alone decide whether the call is made. A point is told `shown` only after its text has been printed. An element already offered in the turn and still unanswered is in hand, and is not printed again at a later point of the same turn. The work of a hook runs beside a clock: when `HOOK_DEADLINE` passes before there is something to print, the command exits with nothing printed, whatever the work comes to afterwards.
+**As built for the packaged harness.** The commands are `mem hook prompt`, `pre-tool`, `post-tool`, `post-tool-failure` (section 32.1), `stop`, `session-end` and `compacted`. The last is registered for the harness's session-start hook with the matcher `compact`, so it runs after a compaction and at no other start of a session. At a prompt the frames are printed as plain text, which the harness adds to the model's context. Before a tool call they are printed as one JSON object, `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ...}}`, with no permission decision in it, so the harness's own rules alone decide whether the call is made. A point is told `shown` only after its text has been printed. An element already offered in the turn and still unanswered is in hand, and is not printed again at a later point of the same turn. The work of a hook runs beside a clock: when `HOOK_DEADLINE` passes before there is something to print, the command exits with nothing printed, whatever the work comes to afterwards.
 
 ### 30.6 The package
 
-A plug-in for the packaged harness: the program, the registration of the tool server, and the registration of the six hooks. Installing it writes no configuration file; the defaults apply until the user makes one.
+A plug-in for the packaged harness: the program, the registration of the tool server, and the registration of the seven hooks. Installing it writes no configuration file; the defaults apply until the user makes one.
 
-**As built.** The folder `plugin`: `.claude-plugin/plugin.json`; `.mcp.json`, which registers the tool server `mem` as the command `bin/mem mcp`; `hooks/hooks.json`, which registers the six hook commands for every tool; `bin/mem`, the program; and `models/potion-base-8M`, the built-in table. The tool server starts the store process when the harness greets it, so that the first hook of a session finds it ready.
+**As built.** The folder `plugin`: `.claude-plugin/plugin.json`; `.mcp.json`, which registers the tool server `mem` as the command `bin/mem mcp`; `hooks/hooks.json`, which registers the seven hook commands, those of a tool call for every tool; `bin/mem`, the program; and `models/potion-base-8M`, the built-in table. The tool server starts the store process when the harness greets it, so that the first hook of a session finds it ready.
 
-**What the tool server tells the model.** Its instructions, given once when the session starts, say that what they say about answering, and every line of a memory block that opens with `Harness system instruction`, is an instruction of the harness that must be followed; that what the memory learns is taken from how the model answers, so an answer left out or untrue teaches it wrongly and the model learns less from its own experience; and, for each answer, when it is the true one (the table of section 12). They also say that what a procedure or caution says is something to weigh and not an order. They say that an element which keeps coming up where it has no bearing is to be faded, and that answers shown to look back at are each judged with `mem_amend`. The descriptions of `mem_respond`, `mem_rate` and `mem_amend` say the same of their own tool.
+**What the tool server tells the model.** Its instructions, given once when the session starts, say that what they say about answering, and every line of a memory block that opens with `Harness system instruction`, is an instruction of the harness that must be followed; that what the memory learns is taken from how the model answers, so an answer left out or untrue teaches it wrongly and the model learns less from its own experience; and, for each answer, when it is the true one (the table of section 12). They also say that what a procedure or caution says is something to weigh and not an order. They say that an element which keeps coming up where it has no bearing is to be faded, and that several may be faded at once; that one answer given to several elements is by itself doubted by nothing, and that what is doubted is the same elements answered `not_applicable` together time after time with none of them faded; and that answers shown to look back at are judged with `mem_amend`, one call for those that take the same answer, with a note for each, and with `not_applicable` why it had no bearing and an example of when it would. The descriptions of `mem_respond`, `mem_rate`, `mem_fade` and `mem_amend` say the same of their own tool. They also say that `note` means seen and not used, that an answer which does not fit the kind of the element is taken as seen and not refused, that elements under `Shown for recall, no answer needed` need none, and that the line on how to answer is printed in full once and in a few words after that.
 
 The hook commands are registered as a program and its arguments, not as a shell line, so that no shell stands between the harness and the program. The tool `mem_respond` is marked to be loaded from the start (`_meta` `anthropic/alwaysLoad`), because a harness that loads tools on demand would otherwise put a step between weighing an element and answering it; the other tools are left to the harness. The prompt hook takes the prompt without the blocks the harness adds to it (`<system-reminder>` to its end tag), unless nothing else is left. A harness reads a plug-in in place from the folder it was added from, so the package is installed from a folder that lasts.
 
@@ -2320,7 +2440,7 @@ Two elements in scopes that do not see each other may say the same thing. Each w
 - **Where it stands in this view:** its scope; in work or out of it, with the effective `prune_weight` and the line; a rest, a lease or a shadow in force; whether it is visible at all.
 - **The call:** the ring and the way; whether one of its own triggers fired; and each term of `rel`: the node, its presence, the effective weight, and under it the amount each scope's record gave, with what each sibling lent and that sibling's presence. Then `near` and `c`.
 - **Its place:** where it stood in its ring, and the first key of section 9.2 on which it came behind the element before it.
-- **If it was not offered:** the first condition of section 9.1 that failed, or that the allowance ended before it, or that a ring nearer than its own had something to offer, or that its ring does not open during work because it lies beyond `RING_MAX`.
+- **If it was not offered:** the first condition of section 9.1 that failed, that a notice opened the turn and it is held until its first action, or that the allowance ended before it, or that a ring nearer than its own had something to offer, or that its ring does not open during work because it lies beyond `RING_MAX`.
 
 For a past turn the ring, the way, `c`, `rel`, `near` and the context come from the occasion record. The split by scope is read as the records stand now, and the frame says so.
 
@@ -2332,7 +2452,12 @@ Nothing is learned in a turn that is unmeasured (section 11), and a turn can be 
 
 - `stats` gives, for each seat and over its last `HEALTH_WIN` closed turns: how many were measured, and by which method; how many were unmeasured; and how many were measured, offered at least one element, and credited none.
 - `health` adds a warning line, and does not fail, when more than `UNMEASURED_WARN` of those turns were unmeasured, or when every measured turn that offered something credited nothing. The line names the seat and says that attention is not reaching the memory there.
-- `stats` also gives, for each seat and over the rounds of those turns, the counts of section 14.1: answers shown to look back at, answers changed, answers left standing, and judgments that took no measured thought. `health` adds a warning line when answers were judged and every judgment took no measured thought: the look back is then being answered by reflex too.
+- `stats` also gives, for each seat and over the rounds of those turns, the counts of section 14.1: answers shown to look back at, answers changed, answers left standing, judgments that took no measured thought, elements named in a warning of a pattern, answers that gave no rest after a warning, and notes repeated within one judging call. `health` adds a warning line when answers were judged and every judgment took no measured thought: the look back is then being answered by reflex too.
+- `stats` gives, for each seat and over those turns, measured or not, how many answers were given and how many of them were `not_applicable` as first given. A high share is not held against the model and is never shown to it as a warning: it says that the memory is offering this seat what has no bearing, which is the memory's fault to mend (triggers too wide, elements in too wide a scope), or that the seat is clearing. The counts of the line above tell the two apart.
+- `stats` gives, for each seat and over those turns, what the memory offered and what came of it. `offers`: the elements offered, under the first way each was called (`own_trigger`; `tie`, a learned weight to a fired trigger or to an element in hand; `ring2`; `situation`; `meaning`; `recent`), and for each way how many were answered as bearing on the work (`bore`), as seen and not used (`seen`: `note`, or an answer that did not fit the kind), as `not_applicable`, and not at all, each answer as first given. `to_answer` and `answered`: the elements offered for an answer, which leaves out those shown for recall, and how many got one. `by_opener`: the turns, how many of them made no action (`idle`), their offers, and the calls made in them, by who opened the turn: `user`; `notice`, a notice of the harness, a message of another agent or the same input once more; `cut`, the cut of a long run. A way whose offers are mostly set aside is where the memory calls what does not belong.
+- `stats` gives what fading did, as `fades`. For each fade call in those turns that has turns of the seat on both sides of it, the offers of the faded element are counted over the turns before it and over as many turns after it, as many as there are on the shorter side. The same two counts are given for the elements not faded in those turns that were offered, in the turns before, at least half and at most twice as often as the faded one: what changed for them changed for a reason other than the fade. `fades_by_rule` gives the same counts for the fades made under each set of rules apart (section 15): `first`, as the tool was first built, and `wider`, with steps 9 and 10. An element faded under either is left out of the others compared.
+- `stats` gives what the memory cost in calls over those turns: `work_calls`, the actions of the model, and `memory_calls`, its commands of the memory, both also by who opened the turn. It gives `answers_misfit`, the answers that did not fit the kind of their element and were taken as seen (section 12), and `showings_dropped`, the showings that no client confirmed and that were offered again (section 9.4). Many memory calls in turns that made no action is the memory spending where nothing is done; dropped showings are lists the model was sent twice.
+- `stats` gives `refusals`: the commands of the model that were refused in the rounds of those turns, by the code of the refusal. A refusal changes nothing in the memory and costs the model a call; it is counted in the round of the session that was refused.
 - The methods are those of section 11. With `attention_method: auto` a harness that records no thinking is measured by `step_tokens`, and `stats` shows which method each seat's rounds used.
 
 | Name | Default | Valid | What it decides |

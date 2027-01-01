@@ -43,6 +43,27 @@ pub fn window(average: &MovingAverage) -> f64 {
     average.avg * average.n as f64
 }
 
+/// Takes an amount off an entry that attention had added to, not below 0
+/// (section 14.2). What is taken leaves the entry's window with it, so
+/// that a fade call does not take it back a second time. Gives what was
+/// taken.
+pub fn lower(entry: &mut WeightEntry, amount: f64) -> f64 {
+    let taken = amount.min(entry.weight.max(0.0));
+    if taken.is_nan() || taken <= 0.0 {
+        return 0.0;
+    }
+    entry.weight -= taken;
+    lower_average(&mut entry.average, taken);
+    taken
+}
+
+/// Takes an amount out of the window of a moving average, not below 0.
+pub fn lower_average(average: &mut MovingAverage, taken: f64) {
+    if average.n > 0 {
+        average.avg = (average.avg - taken / average.n as f64).max(0.0);
+    }
+}
+
 /// The entry of a row, or an entry at 0 where the row has none.
 pub fn entry_or_zero(txn: &dyn Txn, owner: NodeId, target: NodeId) -> StoreResult<WeightEntry> {
     Ok(txn.weight(owner, target)?.unwrap_or(WeightEntry {

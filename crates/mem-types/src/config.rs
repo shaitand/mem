@@ -424,6 +424,10 @@ chosen_values! {
     /// `NA_FADE`: answers of `not_applicable` one after the other at which
     /// the memory says to decide about fading the element.
     na_fade: u64 = 3, [at_least(1.0), open()];
+    /// `TOLD_AGAIN`: turns that leave an offered element unanswered, or
+    /// rounds asked for a rating and closed with none, after which what
+    /// the session was told in full is said in full again.
+    told_again: u64 = 3, [at_least(1.0), open()];
     /// `BATCH`: elements answered by one response at which the answers
     /// are looked back at as a batch.
     batch: u64 = 3, [at_least(2.0), open()];
@@ -818,6 +822,7 @@ mod tests {
         ("rate_win", 50.0),
         ("r_max", 3.0),
         ("na_fade", 3.0),
+        ("told_again", 3.0),
         ("batch", 3.0),
         ("look_back", 6.0),
         ("lease", 5.0),

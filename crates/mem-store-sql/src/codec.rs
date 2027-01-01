@@ -765,7 +765,32 @@ struct SessionStack(
     Vec<StackEntry>,
     Option<Vec<StackEntry>>,
     #[serde(default)] bool,
+    // Whether the session has been told how to answer, and the round in
+    // which it was last told that an idle pass is due. A body written
+    // before these were kept reads as not told.
+    #[serde(default)] bool,
+    #[serde(default)] Option<u64>,
+    // What else it has been told in full, and let lapse since.
+    #[serde(default)] mem_types::Heard,
 );
+
+/// The column of a session's row that holds its stack.
+const SESSION_STACK: usize = 9;
+
+/// Whether a stored body of a session's stack says what this one says,
+/// whatever number of parts it was written with.
+fn same_stack(cell: &Owned, stored: Value<'_>) -> bool {
+    let (Owned::Text(now), Value::Text(then)) = (cell, stored) else {
+        return false;
+    };
+    match (
+        serde_json::from_str::<SessionStack>(now),
+        serde_json::from_str::<SessionStack>(then),
+    ) {
+        (Ok(now), Ok(then)) => now == then,
+        _ => false,
+    }
+}
 
 pub(crate) fn session_cells(row: &SessionRow) -> StoreResult<Cells> {
     // Every field is named, so a field added to the row cannot be left out
@@ -783,6 +808,9 @@ pub(crate) fn session_cells(row: &SessionRow) -> StoreResult<Cells> {
         stack,
         next_stack,
         own_stack,
+        told,
+        idle_told,
+        heard,
     } = row;
     Ok(vec![
         text(&id.0),
@@ -798,11 +826,24 @@ pub(crate) fn session_cells(row: &SessionRow) -> StoreResult<Cells> {
         } else {
             opt_id(Some(seat.0), "seat")?
         },
-        if stack.is_empty() && next_stack.is_none() && !own_stack {
+        if stack.is_empty()
+            && next_stack.is_none()
+            && !own_stack
+            && !told
+            && idle_told.is_none()
+            && heard.is_nothing()
+        {
             Owned::Null
         } else {
             body(
-                &SessionStack(stack.clone(), next_stack.clone(), *own_stack),
+                &SessionStack(
+                    stack.clone(),
+                    next_stack.clone(),
+                    *own_stack,
+                    *told,
+                    idle_told.map(|round| round.0),
+                    *heard,
+                ),
                 "stack of a session",
             )?
         },
@@ -810,10 +851,18 @@ pub(crate) fn session_cells(row: &SessionRow) -> StoreResult<Cells> {
 }
 
 pub(crate) fn session_from(cols: &dyn Cols) -> StoreResult<SessionRow> {
-    let SessionStack(stack, next_stack, own_stack) = match get_opt_text(cols, 9)? {
-        Some(_) => get_body(cols, 9, "stack of a session")?,
-        None => SessionStack(Vec::new(), None, false),
-    };
+    let SessionStack(stack, next_stack, own_stack, told, idle_told, heard) =
+        match get_opt_text(cols, 9)? {
+            Some(_) => get_body(cols, 9, "stack of a session")?,
+            None => SessionStack(
+                Vec::new(),
+                None,
+                false,
+                false,
+                None,
+                mem_types::Heard::default(),
+            ),
+        };
     Ok(SessionRow {
         id: SessionId(text_at(cols, 0)?.to_owned()),
         turn_count: get_bits(cols, 1)?,
@@ -830,6 +879,9 @@ pub(crate) fn session_from(cols: &dyn Cols) -> StoreResult<SessionRow> {
         stack,
         next_stack,
         own_stack,
+        told,
+        idle_told: idle_told.map(mem_types::RoundId),
+        heard,
     })
 }
 
@@ -1125,6 +1177,12 @@ pub(crate) fn check_stored(table: Table, cols: &dyn Cols) -> Option<String> {
     for (index, cell) in again.iter().enumerate() {
         match cols.get(index) {
             Ok(stored) if cell.is(stored) => {}
+            // A session's stack written by an older program holds fewer
+            // parts: it agrees where it reads as the same.
+            Ok(stored)
+                if table == Table::Session
+                    && index == SESSION_STACK
+                    && same_stack(cell, stored) => {}
             Ok(_) => {
                 return Some(format!(
                     "column {} ({}) does not agree with the row it belongs to",
@@ -1169,16 +1227,43 @@ mod tests {
             stack: vec![entry],
             next_stack: Some(vec![entry]),
             own_stack: true,
+            told: true,
+            idle_told: Some(mem_types::RoundId(12)),
+            heard: mem_types::Heard {
+                missed: 2,
+                rate: true,
+                look: false,
+                unrated: 1,
+            },
             ..SessionRow::default()
         };
         let cells = session_cells(&row).unwrap();
         assert_eq!(session_from(&Stored(cells.clone())).unwrap(), row);
-        // A body of two parts, as it was written before a session could
-        // hold its stack as its own.
         let Owned::Text(line) = &cells[9] else {
             panic!("the stack is a body");
         };
-        let old = line
+        // A body of three parts, as it was written before a session kept
+        // what it had been told: it reads as told nothing.
+        let three = line
+            .strip_suffix(",true,12,{\"missed\":2,\"rate\":true,\"look\":false,\"unrated\":1}]")
+            .expect("the parts a session is told by")
+            .to_owned()
+            + "]";
+        let mut earlier = cells.clone();
+        earlier[9] = Owned::Text(three.clone());
+        let read = session_from(&Stored(earlier.clone())).unwrap();
+        assert!(read.own_stack);
+        assert_eq!((read.told, read.idle_told), (false, None));
+        // The shorter body is no fault in the store: the check of stored
+        // rows takes it as it reads. A body that cannot be read is one.
+        assert_eq!(check_stored(Table::Session, &Stored(cells.clone())), None);
+        assert_eq!(check_stored(Table::Session, &Stored(earlier.clone())), None);
+        let mut broken = earlier;
+        broken[9] = Owned::Text(three.replacen('[', "", 1));
+        assert!(check_stored(Table::Session, &Stored(broken)).is_some());
+        // A body of two parts, as it was written before a session could
+        // hold its stack as its own.
+        let old = three
             .strip_suffix(",true]")
             .expect("the last part")
             .to_owned()
@@ -1191,6 +1276,14 @@ mod tests {
             (read.stack, read.next_stack),
             (row.stack.clone(), row.next_stack.clone())
         );
+        // A session told how to answer keeps that with no stack at all.
+        let told = SessionRow {
+            id: SessionId("t".to_owned()),
+            told: true,
+            ..SessionRow::default()
+        };
+        let cells = session_cells(&told).unwrap();
+        assert_eq!(session_from(&Stored(cells)).unwrap(), told);
         // A session in the root with no stack keeps the column empty.
         let plain = SessionRow {
             id: SessionId("p".to_owned()),

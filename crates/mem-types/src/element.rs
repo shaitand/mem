@@ -317,6 +317,22 @@ pub struct ElementNode {
     /// the other, with no other answer between (section 12).
     #[serde(default, skip_serializing_if = "crate::records::is_no_count")]
     pub na_run: u64,
+    /// Set when such a run was shown to the model to look back at, for
+    /// how often or how the element was answered (section 14.1). While it
+    /// is set, an answer of `not_applicable` given to it together with
+    /// others gives it no rest (section 12).
+    #[serde(default, skip_serializing_if = "crate::records::is_false")]
+    pub na_warned: bool,
+    /// What `na_run` stood at when the element was last faded (section
+    /// 15): a fade does not end the run, and the run is doubted again only
+    /// once it has grown past this. Empty where the run has not been
+    /// faded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub na_faded: Option<u64>,
+    /// The situations it is tied to by an example the model gave of when
+    /// it would apply, and has not yet met (section 14.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supposed: Vec<NodeId>,
     /// The last non-empty note given with a response.
     pub last_note: Option<String>,
     /// The round of creation. It stands in where `last_attended` or

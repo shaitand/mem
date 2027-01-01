@@ -15,8 +15,8 @@ use crate::Env;
 use crate::attribution::{attribute_turn, step_of_reply, take_turn_report};
 use crate::context::{PointMeaning, prepare_point};
 use crate::fade::{FadeOutcome, fade_in_turn};
-use crate::frames::{answers_frame, idle_due_frame, rate_frame};
-use crate::offer::{PointInput, PointOutcome, confirm_shown, make_point};
+use crate::frames::{answers_frame, idle_due_frame, pattern_line, rate_frame};
+use crate::offer::{PointInput, PointOutcome, confirm_shown, is_held, make_point};
 use crate::pruning::all_element_nodes;
 use crate::query::{LookOutcome, look_element};
 use crate::records::Origin;
@@ -86,6 +86,37 @@ pub struct OpenTurn {
     /// taken at its next prompt and at no other opening of a turn: not at
     /// a cut, and not where a command opens one (section 31.2).
     pub prompt: bool,
+}
+
+/// One answer to judge with `mem amend` (section 14.1).
+#[derive(Clone, Copy, Debug)]
+pub struct Amending<'a> {
+    /// The element.
+    pub id: ElementId,
+    /// The turn of the answer, where one is named.
+    pub of_turn: Option<TurnNo>,
+    /// What was done about it, or why it had no bearing.
+    pub note: Option<&'a str>,
+    /// With `not_applicable`: an example of work it would bear on.
+    pub when: Option<&'a str>,
+}
+
+/// How an element stands answered (section 12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NaRun {
+    /// The element, by its current version.
+    pub id: ElementId,
+    /// Answers of `not_applicable` or `note` one after the other.
+    pub run: u64,
+    /// Whether its answer in the open turn gave it no rest.
+    pub unrested: bool,
+    /// Its kind.
+    pub kind: mem_types::ElementKind,
+    /// Whether its answer in the open turn does not fit its kind.
+    pub misfit: bool,
+    /// What the run stood at when the element was last faded, where it
+    /// has been.
+    pub faded: Option<u64>,
 }
 
 /// What opening a turn did.
@@ -182,9 +213,29 @@ fn log_command(
     names: Vec<NodeId>,
     seq_read: u64,
 ) -> MemResult<()> {
+    let id = CommandId(ids.take(IdKind::Command)?);
+    log_command_as(
+        txn, id, session, turn, pass, call, op, action, names, seq_read,
+    )
+}
+
+/// Writes the entry of a command whose id was taken beforehand.
+#[allow(clippy::too_many_arguments)] // The fields of the record.
+fn log_command_as(
+    txn: &mut dyn Txn,
+    id: CommandId,
+    session: Option<&SessionId>,
+    turn: Option<TurnNo>,
+    pass: Option<PassId>,
+    call: &CallRef,
+    op: &str,
+    action: bool,
+    names: Vec<NodeId>,
+    seq_read: u64,
+) -> MemResult<()> {
     txn.put_command(&CommandRecord {
         seat: rows::seat(txn),
-        id: CommandId(ids.take(IdKind::Command)?),
+        id,
         request: call.request.clone(),
         session: session.cloned(),
         turn,
@@ -505,10 +556,9 @@ impl<'a> Engine<'a> {
             let Some(round) = row.open_round else {
                 return Ok(None);
             };
-            Ok(txn.round(round)?.filter(|round| {
-                !round.closed
-                    && u64::try_from(round.turns.len()).unwrap_or(u64::MAX) >= config.n_round
-            }))
+            Ok(txn
+                .round(round)?
+                .filter(|round| !round.closed && round.counted() >= config.n_round))
         })?;
         if let Some(round) = unrated {
             opened.round_closed_before = Some(self.run_as(Who::Session(session), |txn, _| {
@@ -595,12 +645,22 @@ impl<'a> Engine<'a> {
                     Ok(RoundRow {
                         id: RoundId(ids.take(IdKind::Round)?),
                         session: session.clone(),
+                        worked: Some(0),
                         ..RoundRow::default()
                     })
                 },
                 Ok,
             )?;
+            // A notice, or a turn a command opened after the input's own
+            // turn had closed, carries no words of the user's.
+            let unspoken = (!input.prompt && !input.cut)
+                || notice::is_notice(&input.input_text, &config.notice_prefixes);
             round.turns.push(number);
+            // A turn the user opened counts toward the round at once; one
+            // a notice opened counts from its first action (section 14).
+            if !unspoken && let Some(worked) = round.worked.as_mut() {
+                *worked = worked.saturating_add(1);
+            }
             row.open_round = Some(round.id);
             txn.put_round(&round)?;
             txn.put_turn(&TurnRow {
@@ -613,10 +673,9 @@ impl<'a> Engine<'a> {
                 open: true,
                 first_reply: input.first_reply,
                 seat: seating.seat,
-                // A notice, or a turn a command opened after the input's
-                // own turn had closed, carries no words of the user's.
-                unspoken: (!input.prompt && !input.cut)
-                    || notice::is_notice(&input.input_text, &config.notice_prefixes),
+                unspoken,
+                worked: !unspoken,
+                went_on: same_input,
                 ..TurnRow::default()
             })?;
             // Leases that end at this round end; a `standing` element that
@@ -632,12 +691,24 @@ impl<'a> Engine<'a> {
                     txn.put_element_node(&node)?;
                 }
             }
-            // A rest is counted in inputs. A turn on the input the session
-            // already had puts every rest forward by one; on a new input,
-            // the rests that have run out end.
+            // A rest is counted in inputs that brought work. A turn on the
+            // input the session already had puts every rest forward by
+            // one, and so does a turn that follows one a notice opened and
+            // that made no action: nothing was weighed there, and it used
+            // up none of the rest. On a new input otherwise, the rests
+            // that have run out end.
+            // A turn that went on with the input before it was made up
+            // for at its own opening, and is not made up for twice.
+            let idle_before = match last_turn {
+                Some(last) => txn
+                    .turn(last)?
+                    .is_some_and(|turn| turn.unspoken && turn.action_count == 0 && !turn.went_on),
+                None => false,
+            };
+            let forward = u64::from(same_input) + u64::from(idle_before);
             for mut rest in txn.rests_of_session(session)? {
-                if same_input {
-                    rest.rest_until = rest.rest_until.saturating_add(1);
+                if forward > 0 {
+                    rest.rest_until = rest.rest_until.saturating_add(forward);
                     txn.put_rest(&rest)?;
                 } else if row.turn_count >= rest.rest_until {
                     txn.delete_rest(rest.node, session)?;
@@ -653,7 +724,9 @@ impl<'a> Engine<'a> {
 
     /// Computes a point of a turn (section 20.1, step 2), with the rating
     /// question on the round's last turn and the line for an idle pass that
-    /// is due, both at the prompt point.
+    /// is due, both at the point the turn's work opens at: the prompt point
+    /// of a turn the user opened, and the first action of one a notice
+    /// opened, which is held until then (section 9.1).
     fn point(
         &self,
         turn: TurnNo,
@@ -661,6 +734,7 @@ impl<'a> Engine<'a> {
         action: Option<&ActionRecord>,
         responded: Option<NodeId>,
         reply: Option<u64>,
+        with: Option<PointId>,
     ) -> MemResult<PointShown> {
         let meaning = self.meaning_of(turn)?;
         let config = self.env.config;
@@ -675,40 +749,108 @@ impl<'a> Engine<'a> {
                     action,
                     responded,
                     reply,
+                    with,
                     meaning: &meaning,
                     input_ref: None,
                     model: None,
                 },
             )?;
             let mut frames: Vec<String> = outcome.frame.clone().into_iter().collect();
-            if kind == PointKind::Prompt {
-                let row = txn.turn(turn)?.ok_or_else(no_session)?;
-                let last_of_round = txn.round(row.round)?.is_some_and(|round| {
-                    u64::try_from(round.turns.len()).unwrap_or(u64::MAX) >= config.n_round
-                });
+            let row = txn.turn(turn)?.ok_or_else(no_session)?;
+            let opening = match kind {
+                PointKind::Prompt => !is_held(&row),
+                // By the action's own place in the turn, which no other
+                // call made with it can change.
+                PointKind::Action => row.unspoken && action.is_some_and(|action| action.index == 1),
+                PointKind::Response => false,
+            };
+            if opening {
+                let round_row = txn.round(row.round)?;
+                let last_of_round = round_row
+                    .as_ref()
+                    .is_some_and(|round| round.counted() >= config.n_round);
+                let mut session = txn.session(&row.session)?;
+                let heard = session.as_ref().map(|held| held.heard).unwrap_or_default();
+                // What the session has been asked in full already is asked
+                // again in its short form (sections 14 and 14.1): the
+                // question stands until it is answered, and neither a turn
+                // opened on the same input nor a later round needs a
+                // second reading of it.
+                let rate_again =
+                    heard.rate || round_row.as_ref().is_some_and(|round| round.rate_asked);
+                let answers_again =
+                    heard.look || round_row.as_ref().is_some_and(|round| round.answers_asked);
+                // Whether the warning of a pattern was printed for this
+                // round already.
+                let warned_before = round_row.as_ref().is_some_and(|round| round.answers_asked);
+                let mut answers_shown = false;
                 if last_of_round {
                     // Before the question, the answers of the round the
                     // memory has reason to doubt (section 14.1).
-                    if let Some(session) = txn.session(&row.session)? {
-                        let found = lookback::doubts(txn, &self.env, &session)?;
+                    if let Some(session) = &session {
+                        let found = lookback::doubts(txn, &self.env, session)?;
                         if !found.is_empty() {
                             let most = usize::try_from(config.look_back).unwrap_or(usize::MAX);
                             let lines: Vec<String> =
                                 found.iter().take(most).map(lookback::Doubt::line).collect();
-                            frames.push(answers_frame(&lines, found.len() - lines.len()));
+                            // The same elements cleared together time
+                            // after time: one warning names them all.
+                            let named = lookback::pattern_ids(&found);
+                            let in_pattern = u32::try_from(named.len()).unwrap_or(u32::MAX);
+                            // The warning is printed once, and again only
+                            // where it names more than it did.
+                            let warned_of = round_row.as_ref().map_or(0, |r| r.pattern_named);
+                            let pattern = (!named.is_empty()
+                                && (!warned_before || in_pattern > warned_of))
+                                .then(|| pattern_line(&named, config.na_fade));
+                            frames.push(answers_frame(
+                                &lines,
+                                found.len() - lines.len(),
+                                pattern,
+                                answers_again,
+                            ));
+                            answers_shown = true;
+                            lookback::mark_warned(txn, &found, lines.len())?;
                             let listed = u32::try_from(lines.len()).unwrap_or(u32::MAX);
                             if let Some(mut round) = txn.round(row.round)?
-                                && listed > round.answers_listed
+                                && (listed > round.answers_listed
+                                    || in_pattern > round.pattern_named)
                             {
-                                round.answers_listed = listed;
+                                round.answers_listed = round.answers_listed.max(listed);
+                                round.pattern_named = round.pattern_named.max(in_pattern);
                                 txn.put_round(&round)?;
                             }
                         }
                     }
-                    frames.push(rate_frame());
+                    frames.push(rate_frame(rate_again));
+                    if let Some(mut round) = txn.round(row.round)?
+                        && (!round.rate_asked || (answers_shown && !round.answers_asked))
+                    {
+                        round.rate_asked = true;
+                        round.answers_asked |= answers_shown;
+                        txn.put_round(&round)?;
+                    }
                 }
-                if crate::idle::due(txn, &self.env, Some(&row.session))? {
+                // What the point carries in full is kept with it: the
+                // session has read it once the point is confirmed shown
+                // (section 9.4), and not before.
+                let rate_full = last_of_round && !rate_again;
+                let look_full = answers_shown && !answers_again;
+                if (rate_full || look_full)
+                    && let Some(mut record) = txn.point(outcome.point)?
+                {
+                    record.rate_full = rate_full;
+                    record.look_full = look_full;
+                    txn.put_point(&record)?;
+                }
+                // That an idle pass is due is said once in a round.
+                if let Some(session) = session.as_mut()
+                    && session.idle_told != Some(row.round)
+                    && crate::idle::due(txn, &self.env, Some(&row.session))?
+                {
                     frames.push(idle_due_frame());
+                    session.idle_told = Some(row.round);
+                    txn.put_session(session)?;
                 }
             }
             Ok(PointShown { outcome, frames })
@@ -717,7 +859,7 @@ impl<'a> Engine<'a> {
 
     /// The prompt point of a turn (section 20.1, step 2).
     pub fn prompt_point(&self, turn: TurnNo) -> MemResult<PointShown> {
-        self.point(turn, PointKind::Prompt, None, None, None)
+        self.point(turn, PointKind::Prompt, None, None, None, None)
     }
 
     /// Confirms that the client printed the lines of a point (section 9.4).
@@ -772,13 +914,28 @@ impl<'a> Engine<'a> {
                 txn.put_turn(&row)?;
                 Ok(())
             })?;
-            cut_prompt = Some(self.prompt_point(opened.turn)?);
+            // Its prompt point is made for the reply that made the call:
+            // no call of that reply drops what it offers before it is
+            // confirmed (section 9.4).
+            cut_prompt =
+                Some(self.point(opened.turn, PointKind::Prompt, None, None, call.reply, None)?);
             turn = self.read(|txn| open_turn_row(txn, session))?;
         }
         let number = turn.number;
         let action = self.run_as(Who::Session(session), |txn, ids| {
             let mut row = txn.turn(number)?.ok_or_else(no_session)?;
             row.action_count = row.action_count.saturating_add(1);
+            // The first action of a turn a notice opened: from here it
+            // counts toward its round (section 14).
+            if !row.worked {
+                row.worked = true;
+                if let Some(mut round) = txn.round(row.round)?
+                    && let Some(worked) = round.worked
+                {
+                    round.worked = Some(worked.saturating_add(1));
+                    txn.put_round(&round)?;
+                }
+            }
             let action = ActionRecord {
                 failed: false,
                 turn: number,
@@ -813,7 +970,17 @@ impl<'a> Engine<'a> {
             )?;
             Ok(action)
         })?;
-        let point = self.point(number, PointKind::Action, Some(&action), None, call.reply)?;
+        // The prompt point of a turn the run was just cut into is printed
+        // with this one: its showings are not yet known to be unshown.
+        let with = cut_prompt.as_ref().map(|shown| shown.outcome.point);
+        let point = self.point(
+            number,
+            PointKind::Action,
+            Some(&action),
+            None,
+            call.reply,
+            with,
+        )?;
         let id = point.outcome.point;
         self.run(|txn, _| {
             let mut stored = action.clone();
@@ -921,6 +1088,10 @@ impl<'a> Engine<'a> {
             }
             let mut given = input.clone();
             given.together = u32::try_from(named.len()).unwrap_or(u32::MAX);
+            // The command's id is taken first: the answers it gives carry
+            // it, so that those given by one response can be told.
+            let command = CommandId(ids.take(IdKind::Command)?);
+            given.call = Some(command);
             given.step = given
                 .step
                 .or_else(|| step_of_reply(turn.first_reply, call.reply));
@@ -934,9 +1105,9 @@ impl<'a> Engine<'a> {
             }
             let last = nodes.last().copied().ok_or_else(no_element)?;
             let seq = rows::store_wide(txn, self.env.config)?.seq;
-            log_command(
+            log_command_as(
                 txn,
-                ids,
+                command,
                 Some(session),
                 Some(turn.number),
                 None,
@@ -950,25 +1121,62 @@ impl<'a> Engine<'a> {
             txn.put_turn(&turn)?;
             Ok((occasions, turn.number, last))
         })?;
-        let point = self.point(turn, PointKind::Response, None, Some(last), call.reply)?;
+        let point = self.point(
+            turn,
+            PointKind::Response,
+            None,
+            Some(last),
+            call.reply,
+            None,
+        )?;
         Ok((occasions, point))
     }
 
-    /// `mem amend` (section 14.1): the model's judgment of an answer it
-    /// gave earlier in the round. In an open turn the command is logged,
-    /// so the thought of the step that made it counts on the element.
+    /// `mem amend` (section 14.1): the model's judgment of answers it
+    /// gave earlier in the round, one answer for all of them and a note
+    /// for each, all of them or none. In an open turn the command is
+    /// logged, so the thought of the step that made it counts on the
+    /// elements.
     pub fn amend(
         &self,
         session: &SessionId,
-        id: ElementId,
-        of_turn: Option<TurnNo>,
         response: mem_types::Response,
-        note: Option<&str>,
+        items: &[Amending<'_>],
         call: &CallRef,
-    ) -> MemResult<lookback::Judgment> {
+    ) -> MemResult<Vec<(ElementId, lookback::Judgment)>> {
+        // The meaning of each example is taken before the transaction: it
+        // may wait on a configured server.
+        let vectors: Vec<Option<mem_types::MeaningVector>> = items
+            .iter()
+            .map(|item| {
+                item.when
+                    .filter(|_| response == mem_types::Response::NotApplicable)
+                    .and_then(|example| lookback::example_meaning(&self.env, example))
+            })
+            .collect();
         self.run_as(Who::Session(session), |txn, ids| {
             let row = txn.session(session)?.ok_or_else(no_session)?;
-            let (node, _) = rows::resolve_element(txn, id)?;
+            let several = items.len() > 1;
+            let mut judging = Vec::with_capacity(items.len());
+            let mut nodes: Vec<NodeId> = Vec::new();
+            for (item, vector) in items.iter().zip(&vectors) {
+                let (node, _) = rows::resolve_element(txn, item.id).map_err(|e| match e {
+                    MemError::Refused { code, message } if several => {
+                        MemError::refused(code, format!("{}: {message}", IdRef::Element(item.id)))
+                    }
+                    other => other,
+                })?;
+                if !nodes.contains(&node.node) {
+                    nodes.push(node.node);
+                }
+                judging.push(lookback::Judging {
+                    node: node.node,
+                    of_turn: item.of_turn,
+                    note: item.note,
+                    when: item.when,
+                    when_vector: vector.as_ref(),
+                });
+            }
             let mut open = match row.open_turn {
                 Some(number) => txn.turn(number)?.filter(|turn| turn.open),
                 None => None,
@@ -976,17 +1184,17 @@ impl<'a> Engine<'a> {
             let step = open
                 .as_ref()
                 .and_then(|turn| step_of_reply(turn.first_reply, call.reply));
-            let judgment = lookback::judge(
+            let judged = lookback::judge_each(
                 txn,
                 &self.env,
                 ids,
-                &row,
-                open.as_ref(),
-                node.node,
-                of_turn,
-                response,
-                note,
-                step,
+                &lookback::JudgedBy {
+                    session: &row,
+                    open: open.as_ref(),
+                    response,
+                    step,
+                },
+                &judging,
             )?;
             if let Some(turn) = open.as_mut() {
                 let seq = rows::store_wide(txn, self.env.config)?.seq;
@@ -999,29 +1207,86 @@ impl<'a> Engine<'a> {
                     call,
                     "amend",
                     false,
-                    vec![node.node],
+                    nodes,
                     seq,
                 )?;
                 attribute_turn(txn, &self.env, ids, turn)?;
                 txn.put_turn(turn)?;
             }
-            Ok(judgment)
+            Ok(items.iter().map(|item| item.id).zip(judged).collect())
         })
     }
 
-    /// How many times running each of these elements stands answered
-    /// `not_applicable` in the session's seat (section 12).
-    pub fn na_runs(
-        &self,
-        session: &SessionId,
-        elements: &[ElementId],
-    ) -> MemResult<Vec<(ElementId, u64)>> {
+    /// The session's context was shortened by its harness (section 9.3):
+    /// what it was told in full may be gone from what the model reads, so
+    /// each instruction is said in full once more. A session the store
+    /// does not know is told in full anyway, and nothing is done for it.
+    pub fn compacted(&self, session: &SessionId) -> MemResult<()> {
+        self.run_as(Who::Session(session), |txn, _| {
+            if let Some(mut row) = txn.session(session)? {
+                row.told = false;
+                row.heard = mem_types::Heard::default();
+                row.idle_told = None;
+                // The round it is in has asked nothing that is still in
+                // front of the model.
+                if let Some(mut round) = row
+                    .open_round
+                    .map(|id| txn.round(id))
+                    .transpose()?
+                    .flatten()
+                    && !round.closed
+                    && (round.rate_asked || round.answers_asked)
+                {
+                    round.rate_asked = false;
+                    round.answers_asked = false;
+                    txn.put_round(&round)?;
+                }
+                txn.put_session(&row)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Counts a command of the model that was refused, by the code of the
+    /// refusal, in the session's open round (section 33.2). A refusal
+    /// changes nothing else; a session with no round open counts nothing.
+    pub fn count_refusal(&self, session: &SessionId, code: ErrorCode) -> MemResult<()> {
+        self.run_as(Who::Session(session), |txn, _| {
+            let open = txn.session(session)?.and_then(|row| row.open_round);
+            if let Some(id) = open
+                && let Some(mut round) = txn.round(id)?
+            {
+                let count = round.refusals.entry(code.as_str().to_owned()).or_default();
+                *count = count.saturating_add(1);
+                txn.put_round(&round)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// How each of these elements stands answered in the session's seat
+    /// (section 12): how many times running `not_applicable`, and whether
+    /// the answer just given gave it no rest.
+    pub fn na_runs(&self, session: &SessionId, elements: &[ElementId]) -> MemResult<Vec<NaRun>> {
         self.read_as(Who::Session(session), |txn| {
-            let mut runs: Vec<(ElementId, u64)> = Vec::new();
+            let open = txn.session(session)?.and_then(|row| row.open_turn);
+            let answered = match open {
+                Some(turn) => txn.occasions_of_turn(turn)?,
+                None => Vec::new(),
+            };
+            let mut runs: Vec<NaRun> = Vec::new();
             for id in elements {
                 let (node, version) = rows::resolve_element(txn, *id)?;
-                if !runs.iter().any(|(held, _)| *held == version.id) {
-                    runs.push((version.id, node.na_run));
+                if !runs.iter().any(|held| held.id == version.id) {
+                    let of_node = |held: &&mem_types::OccasionRecord| held.node == node.node;
+                    runs.push(NaRun {
+                        id: version.id,
+                        run: node.na_run,
+                        unrested: answered.iter().filter(of_node).any(|held| held.unrested),
+                        kind: node.kind,
+                        misfit: answered.iter().filter(of_node).any(|held| held.misfit),
+                        faded: node.na_faded,
+                    });
                 }
             }
             Ok(runs)
@@ -1112,10 +1377,40 @@ impl<'a> Engine<'a> {
         id: ElementId,
         call: &CallRef,
     ) -> MemResult<FadeOutcome> {
+        let mut faded = self.fade_each(session, &[id], call)?;
+        faded
+            .pop()
+            .map(|(_, outcome)| outcome)
+            .ok_or_else(no_element)
+    }
+
+    /// `mem_fade` of several elements by one command (section 15,
+    /// "Several at once"): each is faded as by a call of its own, in the
+    /// order named, all of them or none. An element named twice is faded
+    /// once. A refusal says which element it was about.
+    pub fn fade_each(
+        &self,
+        session: &SessionId,
+        elements: &[ElementId],
+        call: &CallRef,
+    ) -> MemResult<Vec<(ElementId, FadeOutcome)>> {
+        let several = elements.len() > 1;
+        let about = |id: ElementId, error: MemError| match error {
+            MemError::Refused { code, message } if several => {
+                MemError::refused(code, format!("{}: {message}", IdRef::Element(id)))
+            }
+            other => other,
+        };
         self.run_as(Who::Session(session), |txn, ids| {
             let mut turn = open_turn_row(txn, session)?;
-            let (node, _) = rows::resolve_element(txn, id)?;
-            rows::require_live(&node)?;
+            let mut named: Vec<(ElementId, NodeId)> = Vec::new();
+            for id in elements {
+                let (node, _) = rows::resolve_element(txn, *id).map_err(|e| about(*id, e))?;
+                rows::require_live(&node).map_err(|e| about(*id, e))?;
+                if !named.iter().any(|(_, held)| *held == node.node) {
+                    named.push((*id, node.node));
+                }
+            }
             let k = step_of_reply(turn.first_reply, call.reply).unwrap_or(0);
             let seq = rows::store_wide(txn, self.env.config)?.seq;
             log_command(
@@ -1127,16 +1422,21 @@ impl<'a> Engine<'a> {
                 call,
                 "fade",
                 false,
-                vec![node.node],
+                named.iter().map(|(_, node)| *node).collect(),
                 seq,
             )?;
-            // The thinking of step `k` belongs to the element: attribute
-            // with the command logged, so that it is in hand and cancelled
-            // with the rest.
+            // The thinking of step `k` belongs to the elements: attribute
+            // with the command logged, so that each is in hand and
+            // cancelled with the rest.
             attribute_turn(txn, &self.env, ids, &mut turn)?;
-            let outcome = fade_in_turn(txn, &self.env, ids, &mut turn, node.node, k)?;
+            let mut faded = Vec::with_capacity(named.len());
+            for (id, node) in named {
+                let outcome = fade_in_turn(txn, &self.env, ids, &mut turn, node, k)
+                    .map_err(|e| about(id, e))?;
+                faded.push((id, outcome));
+            }
             txn.put_turn(&turn)?;
-            Ok(outcome)
+            Ok(faded)
         })
     }
 
@@ -1158,7 +1458,7 @@ impl<'a> Engine<'a> {
                 .flatten()
                 .filter(|round| !round.closed)
                 .ok_or_else(refuse)?;
-            if u64::try_from(round.turns.len()).unwrap_or(u64::MAX) < config.n_round {
+            if round.counted() < config.n_round {
                 return Err(refuse());
             }
             if row.open_turn.is_some() {

@@ -15,8 +15,8 @@
 //! lead to a review and never to a change of weight.
 
 use crate::Env;
-use crate::attribution::{counts, set_aside, share_base};
-use crate::averages::{enter, entry_or_zero, settle};
+use crate::attribution::{counts, set_aside, share_base, unused};
+use crate::averages::{enter, entry_or_zero, lower, settle};
 use crate::context::make_present;
 use crate::fade::fades_of_turns;
 use crate::rows;
@@ -45,6 +45,9 @@ pub struct RoundOutcome {
     pub marked: Vec<NodeId>,
     /// The elements whose salience changed, with the new value.
     pub salience: Vec<(NodeId, u8)>,
+    /// What a judgment of `not_applicable` took off an entry (section
+    /// 14.2): the element, the node the entry points at, and the amount.
+    pub lowered: Vec<(NodeId, NodeId, f64)>,
 }
 
 /// Step 2: the surprise of a rating against the window (section 14). `q` is
@@ -263,7 +266,7 @@ pub fn close_round(
             let Some(turn) = occasion.turn else {
                 continue;
             };
-            if set_aside(occasion) {
+            if unused(occasion) {
                 said_aside.insert((turn, *node_id));
             } else if occasion.attention.amount > 0.0 && occasion.context_of.is_none() {
                 bearing.insert((turn, *node_id));
@@ -324,7 +327,7 @@ pub fn close_round(
             let of_turn = judged.unwrap_or(turn.number);
             let tied_to_nothing = match judged {
                 Some(judged) => aside.contains(&(judged, *node_id)),
-                None => set_aside(occasion),
+                None => unused(occasion),
             };
             let no_context = Vec::new();
             let context = if tied_to_nothing {
@@ -365,6 +368,58 @@ pub fn close_round(
                 }
             }
         }
+        // Section 14.2: what a judgment of `not_applicable` teaches. The
+        // thought of the step that gave the judgment is taken off the
+        // entries toward the context of the turn judged, divided as step
+        // 3 divides, and added to the entry toward the situation the
+        // example stands for. The element itself is remembered by that
+        // thought as by any other, above.
+        let mut from_entries: BTreeMap<NodeId, f64> = BTreeMap::new();
+        for occasion in occasions {
+            if !occasion.judged || !set_aside(occasion) {
+                continue;
+            }
+            let (Some(at), Some(of_turn)) = (occasion.judged_at, occasion.turn) else {
+                continue;
+            };
+            // After a merge the element may have borne on the work of
+            // that turn by another answer: nothing is taken off then.
+            if !aside.contains(&(of_turn, *node_id)) {
+                continue;
+            }
+            let Some(judging) = turns.get(&at.turn).filter(|turn| turn.measured) else {
+                continue;
+            };
+            let total = share_base(judging);
+            if total.is_nan() || total <= 0.0 {
+                continue;
+            }
+            let thought: f64 = occasions
+                .iter()
+                .filter(|held| held.turn == Some(at.turn))
+                .flat_map(|held| held.attention.parts.iter())
+                .filter(|part| part.step == at.step)
+                .map(|part| (part.amount - part.cancelled).max(0.0))
+                .sum();
+            // One step may have judged two answers of the element.
+            let sharing = occasions
+                .iter()
+                .filter(|held| held.judged && set_aside(held) && held.judged_at == Some(at))
+                .count()
+                .max(1);
+            let g = thought / total * (1.0 + e) / sharing as f64;
+            if g.is_nan() || g <= 0.0 {
+                continue;
+            }
+            if let Some(context) = contexts.get(&of_turn) {
+                for (target, part) in divide(g, context, *node_id) {
+                    *from_entries.entry(target).or_default() += part;
+                }
+            }
+            if let Some(situation) = occasion.toward {
+                *to_entries.entry(situation).or_default() += g;
+            }
+        }
         // Step 5: the sum of what step 3 added enters each entry's moving
         // average as one value.
         // In a seat other than the root every change is shared among the
@@ -383,6 +438,24 @@ pub fn close_round(
                 }
             }
             outcome.gains.push((*node_id, gain));
+        }
+        for (target, amount) in &from_entries {
+            let taken = match &books {
+                Some(books) => books.lower(txn, *target, *amount)?,
+                None => match txn.weight(*node_id, *target)? {
+                    Some(mut entry) => {
+                        let taken = lower(&mut entry, *amount);
+                        if taken > 0.0 {
+                            txn.put_weight(&entry)?;
+                        }
+                        taken
+                    }
+                    None => 0.0,
+                },
+            };
+            if taken > 0.0 {
+                outcome.lowered.push((*node_id, *target, taken));
+            }
         }
         for (target, amount) in &to_entries {
             match &books {
@@ -513,11 +586,36 @@ pub fn close_round(
             txn.put_occasion(&occasion)?;
         }
     }
-    if let Some(mut session) = txn.session(&row.session)?
-        && session.open_round == Some(row.id)
-    {
-        session.open_round = None;
-        txn.put_session(&session)?;
+    if let Some(mut session) = txn.session(&row.session)? {
+        let mut changed = false;
+        if session.open_round == Some(row.id) {
+            session.open_round = None;
+            changed = true;
+        }
+        // A round that was asked for a rating and closed with none
+        // (section 14): at the `TOLD_AGAIN`th since the question was last
+        // printed in full, it is printed in full again, and so is the
+        // instruction on looking back.
+        if row.rate_asked {
+            let mut heard = session.heard;
+            if rating.is_some() {
+                heard.unrated = 0;
+            } else {
+                heard.unrated = heard.unrated.saturating_add(1);
+                if heard.unrated >= config.told_again {
+                    heard.rate = false;
+                    heard.look = false;
+                    heard.unrated = 0;
+                }
+            }
+            if heard != session.heard {
+                session.heard = heard;
+                changed = true;
+            }
+        }
+        if changed {
+            txn.put_session(&session)?;
+        }
     }
     Ok(outcome)
 }

@@ -410,6 +410,7 @@ fn r31_2_a_name_that_is_no_scope_is_left_out_and_nothing_fails() {
             &OpenTurn {
                 input_text: INPUT.to_owned(),
                 stack: stack(&["role/nobody", "role/desktop", "role/desktop"]),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -436,6 +437,7 @@ fn r31_2_a_stack_names_at_most_stack_max_scopes() {
             &OpenTurn {
                 input_text: INPUT.to_owned(),
                 stack: stack(&["a", "b", "c", "d", "e"]),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -474,6 +476,7 @@ fn r31_2_a_session_with_no_stack_sits_in_the_root_and_keeps_its_seat_between_tur
             &plain,
             &OpenTurn {
                 input_text: INPUT.to_owned(),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -496,6 +499,7 @@ fn r31_2_a_session_with_no_stack_sits_in_the_root_and_keeps_its_seat_between_tur
             &seated,
             &OpenTurn {
                 input_text: "another input entirely".to_owned(),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -1036,6 +1040,7 @@ fn r31_12_21_a_session_in_the_root_of_a_store_with_no_scope_writes_no_scope_row(
                         input_text: INPUT.to_owned(),
                         first_reply: Some(1),
                         stack: names.and_then(stack),
+                        prompt: true,
                         ..OpenTurn::default()
                     },
                 )
@@ -1105,4 +1110,109 @@ fn r31_10_every_record_keeps_the_seat_it_was_made_in() {
         assert_eq!(exposure.seat, seat);
     }
     let _ = at_cos;
+}
+
+// ----- section 14.2 in a seat -----
+
+#[test]
+fn r14_2_in_a_seat_a_judgment_takes_from_the_scopes_that_share_the_element_and_marks_the_seat() {
+    const EXAMPLE: &str = "when a disk leaves the building";
+    let mut world = world();
+    world.config.n_round = 2;
+    world.meaning.set(INPUT, &[1.0, 0.0, 0.0]);
+    world.meaning.set(EXAMPLE, &[0.0, 1.0, 0.0]);
+    let roles = roles(&world);
+    let engine = engine(&world);
+    let (id, e) = write_in(
+        &engine,
+        "role/desktop",
+        ElementKind::Caution,
+        "wipe a disk before it leaves",
+        &PUBLISH,
+    );
+    world.age();
+    let trigger = world.version(e).triggers[0];
+    let admin = sid("admin");
+    let answer = |given: Response, thought: i64| {
+        engine.report(&admin, &report(&admin, &[thought])).unwrap();
+        let (_, point) = engine
+            .respond(&admin, id, &response(given, None), &CallRef::reply(1))
+            .unwrap();
+        engine.shown(point.outcome.point).unwrap();
+    };
+    let rate_and_close = || {
+        engine.rate(&admin, Rating::Usual).unwrap();
+        engine.close_turn(&admin, BTreeMap::new()).unwrap()
+    };
+
+    // A round in which the element bears on the work: the seat's thought
+    // ties it to its trigger, shared with the scope it lives in.
+    open_in(&engine, &admin, &ADMIN, INPUT);
+    answer(Response::Used, 600);
+    engine.close_turn(&admin, BTreeMap::new()).unwrap();
+    open_in(&engine, &admin, &ADMIN, INPUT);
+    answer(Response::Used, 600);
+    rate_and_close();
+    let seat = world.begin().session(&admin).unwrap().unwrap().seat;
+    let all = [seat, roles.desktop, roles.budget, ScopeId::ROOT];
+    let parts = |target: NodeId| all.map(|scope| part(&world, scope, e, target));
+    let tied = seen(&engine, &admin, e, trigger);
+    let before = parts(trigger);
+    assert!(tied > 0.0 && before[0] > 0.0 && before[1] > 0.0);
+
+    // A round in which it is set aside, and that answer is judged to
+    // stand, with an example of when it would apply.
+    let (aside, _) = open_in(&engine, &admin, &ADMIN, INPUT);
+    answer(Response::NotApplicable, 100);
+    engine.close_turn(&admin, BTreeMap::new()).unwrap();
+    open_in(&engine, &admin, &ADMIN, INPUT);
+    engine.report(&admin, &report(&admin, &[500])).unwrap();
+    let judged = engine
+        .amend(
+            &admin,
+            Response::NotApplicable,
+            &[super::Amending {
+                id,
+                of_turn: Some(aside),
+                note: Some("no disk was touched in that batch"),
+                when: Some(EXAMPLE),
+            }],
+            &CallRef::reply(1),
+        )
+        .unwrap();
+    let situation = judged[0].1.toward.expect("a situation for the example");
+    // The supposition is the seat's own: the element's row has none.
+    assert_eq!(
+        record(&world, seat, e).unwrap().view.supposed,
+        vec![situation]
+    );
+    assert!(world.node(e).supposed.is_empty());
+    let closed = rate_and_close().round.expect("the round closes");
+
+    let taken: f64 = closed
+        .lowered
+        .iter()
+        .filter(|(node, target, _)| *node == e && *target == trigger)
+        .map(|(_, _, amount)| *amount)
+        .sum();
+    assert!(taken > 0.0, "{:?}", closed.lowered);
+    // The view reads all of what was taken, and the parts of the scopes
+    // that share the element give it up between them, none below 0.
+    assert!(close_to(tied - seen(&engine, &admin, e, trigger), taken));
+    let after = parts(trigger);
+    let given_up: f64 = before.iter().zip(&after).map(|(was, is)| was - is).sum();
+    assert!(close_to(given_up, taken), "{before:?} {after:?}");
+    assert!(after.iter().all(|part| *part >= 0.0), "{after:?}");
+    // Each sharer gives up its share of it, as it took its share of what
+    // was gained (section 31.8); none gains by it.
+    assert!(
+        after[0] <= before[0] && after[1] <= before[1],
+        "{before:?} {after:?}"
+    );
+    // Scopes that do not see the element hold nothing of it.
+    assert_eq!((after[2], after[3]), (0.0, 0.0));
+    // The whole of the thought goes toward the situation of the example.
+    let toward: f64 = parts(situation).iter().sum();
+    assert!(toward > taken, "{toward} toward, {taken} taken");
+    assert!(close_to(seen(&engine, &admin, e, situation), toward));
 }

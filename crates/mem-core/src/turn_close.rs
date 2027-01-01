@@ -16,11 +16,13 @@
 //! over, or attended below a typical act, moves toward the pruning node.
 
 use crate::Env;
-use crate::attribution::{attribute_turn, counts, is_called, share_base, step_of_reply};
+use crate::attribution::{
+    attribute_turn, counts, is_called, seen_only, share_base, step_of_reply, unused,
+};
 use crate::averages::entry_or_zero;
 use crate::context::{ClosedSituation, PointMeaning, close_situation, presence_of};
 use crate::episodes;
-use crate::fade::complete_at_close;
+use crate::fade::{complete_at_close, take_back_entry};
 use crate::offer::drop_unshown;
 use crate::pruning::regret;
 use crate::responses::{FileCheck, complied, confidence_of, note_before, standing_decline};
@@ -29,8 +31,8 @@ use crate::shared;
 use crate::transaction::{IdPool, bump_seq};
 use mem_types::{
     BeforeWindow, Calibration, ElementNode, ElementState, ErrorCode, MemError, MemResult, NodeId,
-    NodeKind, OccasionRecord, PRUNING_NODE, PointKind, RoundNo, SessionRow, ShowingKind, StoreWide,
-    TurnNo, TurnRow, Txn,
+    NodeKind, OccasionRecord, PRUNING_NODE, PointKind, Response, RoundNo, SessionRow, ShowingKind,
+    StoreWide, TurnNo, TurnRow, Txn,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,6 +77,9 @@ pub struct CloseOutcome {
     pub dropped: usize,
     /// Whether the turn's round now holds `N_ROUND` turns.
     pub round_complete: bool,
+    /// The supposed ties met in the turn (section 14.2): the element,
+    /// the situation, and whether the tie was kept.
+    pub supposed_met: Vec<(NodeId, NodeId, bool)>,
 }
 
 /// Whether two elements are neighbours: their meaning vectors are at least
@@ -105,7 +110,12 @@ fn clear_counters(node: &mut ElementNode) {
 
 /// What an attended occasion sets on the element besides the counters
 /// (section 13, after the occasion table).
-pub(crate) fn mark_attended(node: &mut ElementNode, now: RoundNo, showing: ShowingKind) {
+pub(crate) fn mark_attended(
+    node: &mut ElementNode,
+    now: RoundNo,
+    showing: ShowingKind,
+    unused: bool,
+) {
     if node.before_window.is_none() {
         node.before_window = Some(BeforeWindow {
             last_attended: node.last_attended,
@@ -115,7 +125,12 @@ pub(crate) fn mark_attended(node: &mut ElementNode, now: RoundNo, showing: Showi
     }
     node.last_attended = Some(now);
     if showing != ShowingKind::Recent {
-        node.recent_from = now;
+        // Set aside, or seen and not used, it is not among what the work
+        // was lately about: it is not shown again for that alone
+        // (section 8).
+        if !unused {
+            node.recent_from = now;
+        }
         node.unseen = false;
     }
     node.insistent = false;
@@ -262,13 +277,22 @@ pub fn close_turn(
     // Step 1: reports. Occasions of a point never confirmed shown are
     // dropped; the report stored is attributed (steps 2 and 3).
     let mut outcome = CloseOutcome {
-        dropped: drop_unshown(txn, turn.number)?,
+        dropped: drop_unshown(txn, turn.number, None, None)?,
         ..CloseOutcome::default()
     };
+    turn.dropped = turn
+        .dropped
+        .saturating_add(u32::try_from(outcome.dropped).unwrap_or(u32::MAX));
     attribute_turn(txn, env, ids, &mut turn)?;
     complete_at_close(txn, env, &mut turn)?;
     let mut occasions = txn.occasions_of_turn(turn.number)?;
     occasions.sort_by_key(|o| o.id);
+    // An element offered for an answer that got none (section 9.3). One
+    // shown for recall needs none, and an abandoned turn says nothing.
+    let lapsed = !input.abandoned
+        && occasions
+            .iter()
+            .any(|o| is_called(o) && o.response.is_none() && !o.released);
     outcome.measured = turn.measured;
     let total = share_base(&turn);
     let any_measured = occasions.iter().any(|o| o.attention.amount > 0.0);
@@ -360,7 +384,7 @@ pub fn close_turn(
                     }
                 }
                 clear_counters(&mut node);
-                mark_attended(&mut node, now, occasion.showing.kind);
+                mark_attended(&mut node, now, occasion.showing.kind, unused(occasion));
                 outcome.attended.push(node.node);
                 if trace {
                     traces_attended.push(node.node);
@@ -487,6 +511,56 @@ pub fn close_turn(
         }
     }
 
+    // Section 14.2, "Met and not so": an element tied to a situation by
+    // an example, answered in a turn where that situation is present, has
+    // met it. Answered as bearing on the work, the tie is one like any
+    // other from here. Answered `not_applicable` there too, the example
+    // was wrong, and what it added to the entry is taken back.
+    let situations: BTreeSet<NodeId> = turn
+        .context
+        .iter()
+        .filter(|entry| entry.kind == NodeKind::Situation)
+        .map(|entry| entry.node)
+        .collect();
+    if !situations.is_empty() {
+        for occasion in &occasions {
+            // Seen and no more, it is neither: the supposition stands.
+            if seen_only(occasion) {
+                continue;
+            }
+            let kept = match occasion.response {
+                Some(Response::NotApplicable) => false,
+                Some(
+                    Response::Used | Response::Followed | Response::Adapted | Response::Declined,
+                ) => true,
+                _ => continue,
+            };
+            let Some(mut node) = txn.element_node(occasion.node)? else {
+                continue;
+            };
+            if !node.state.is_live() || !node.supposed.iter().any(|s| situations.contains(s)) {
+                continue;
+            }
+            let met: Vec<NodeId> = node
+                .supposed
+                .iter()
+                .copied()
+                .filter(|s| situations.contains(s))
+                .collect();
+            for situation in &met {
+                if !kept {
+                    take_back_entry(txn, &node, *situation)?;
+                }
+                outcome.supposed_met.push((node.node, *situation, kept));
+            }
+            // The entry may have been written through the view: read the
+            // row again before it is put back.
+            node = txn.element_node(occasion.node)?.unwrap_or(node);
+            node.supposed.retain(|s| !met.contains(s));
+            txn.put_element_node(&node)?;
+        }
+    }
+
     // Step 9: rests, `complied`, and the occasion records.
     end_rests(txn, &session)?;
     let actions = txn.actions_of_turn(turn.number)?;
@@ -532,12 +606,20 @@ pub fn close_turn(
     if session.open_turn == Some(turn.number) {
         session.open_turn = None;
     }
+    // An element offered for an answer and left with none (section 9.3):
+    // at the `TOLD_AGAIN`th such turn since the session was told in full
+    // how to answer, it is told in full again.
+    if lapsed {
+        session.heard.missed = session.heard.missed.saturating_add(1);
+        if session.heard.missed >= config.told_again {
+            session.told = false;
+        }
+    }
     txn.put_session(&session)?;
     txn.put_store_wide(&wide)?;
     if let Some(mut round) = txn.round(turn.round)? {
         round.total_thinking = round.total_thinking.saturating_add(turn.total_thinking);
-        let turns = u64::try_from(round.turns.len()).unwrap_or(u64::MAX);
-        outcome.round_complete = turns >= config.n_round;
+        outcome.round_complete = round.counted() >= config.n_round;
         txn.put_round(&round)?;
     }
     Ok(outcome)

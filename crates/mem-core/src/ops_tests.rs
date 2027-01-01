@@ -837,7 +837,7 @@ fn r12_an_element_set_aside_time_after_time_is_named_for_fading_and_its_answer_i
             assert_eq!(
                 lines[2],
                 format!(
-                    "Harness system instruction (you must follow it): {id} has now been answered not_applicable 3 times running. If it keeps coming up where it has no bearing, fade it: mem_fade {id}. If it did bear on the work, not_applicable was not the true answer: give the true one."
+                    "Harness system instruction (you must follow it): {id} has now been answered not_applicable or note 3 times running. If it keeps coming up where it has no bearing, fade it: mem_fade {id}. If it did bear on the work, give the answer that says so."
                 )
             );
         }
@@ -856,7 +856,7 @@ fn r12_an_element_set_aside_time_after_time_is_named_for_fading_and_its_answer_i
     );
     assert!(
         printed.contains(&format!(
-            "{id} t{third} caution: the queue is closed on Fridays | you answered not_applicable, now 3 times running; if that is true, fade it: mem_fade {id}"
+            "{id} t{third} caution: the queue is closed on Fridays | you answered not_applicable, now 3 times running; fade it if it bears on no work like this (mem_fade {id}), or say when it would"
         )),
         "{printed}"
     );
@@ -901,6 +901,124 @@ fn r12_an_element_set_aside_time_after_time_is_named_for_fading_and_its_answer_i
             "<memory reply>\n\"used\" stands for {id} in t{third}\n</memory>"
         )]
     );
+}
+
+#[test]
+fn r14_1_one_request_judges_several_answers_and_one_fades_several_elements() {
+    const EXAMPLE: &str = "when a batch is published on a Friday";
+    let mut world = World::new();
+    world.config.n_round = 2;
+    world.meaning.set(EXAMPLE, &[0.0, 1.0, 0.0]);
+    let client = Client::new(&world);
+    let ids: Vec<String> = ["queue", "printer"]
+        .iter()
+        .map(|what| {
+            // Written by no session, so that no turn is opened for it.
+            let written = client
+                .send(&client.request(
+                    None,
+                    None,
+                    "write",
+                    json!({
+                        "kind": "caution",
+                        "gist": format!("the {what} is closed on Fridays"),
+                        "triggers": [{ "type": "keyword", "pattern": "publish" }],
+                    }),
+                ))
+                .unwrap();
+            let Outcome::Done(written) = written.outcome else {
+                panic!("the write failed");
+            };
+            written["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    world.age();
+    let open = || {
+        let turn = client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": INPUT, "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+        turn["turn"].as_u64().unwrap()
+    };
+    let first = open();
+    client.ok(
+        Some(1),
+        "respond",
+        json!({ "ids": ids, "response": "not_applicable" }),
+    );
+    client.ok(None, "close-turn", json!({}));
+    open();
+
+    let item = |id: &str, note: Option<&str>, when: Option<&str>| json!({ "id": id, "turn": format!("t{first}"), "note": note, "when": when });
+    let refusal = |args: Value| {
+        let request = client.request(Some("s1"), Some(1), "amend", args);
+        match client.send(&request).expect("an operation").outcome {
+            Outcome::Failed(error) => (error.code, error.message),
+            Outcome::Done(result) => panic!("the judgment was taken: {result}"),
+        }
+    };
+    // `items` is a list with something in it.
+    for items in [json!("e1"), json!([]), json!(["e1"])] {
+        let (code, _) = refusal(json!({ "response": "not_applicable", "items": items }));
+        assert_eq!(code, ErrorCode::BadArgument);
+    }
+    // Each has a note of its own, and with `not_applicable` an example:
+    // the refusal names the one that lacks it, and none is judged.
+    let (code, message) = refusal(json!({
+        "response": "not_applicable",
+        "items": [item(&ids[0], Some("no queue work"), Some(EXAMPLE)), item(&ids[1], Some("no printing"), None)],
+    }));
+    assert_eq!(code, ErrorCode::BadArgument);
+    assert!(
+        message.starts_with(&format!("{}: give `when`", ids[1])),
+        "{message}"
+    );
+    let judged = client.ok(
+        Some(1),
+        "amend",
+        json!({
+            "response": "not_applicable",
+            "items": [
+                item(&ids[0], Some("no queue work in that batch"), Some(EXAMPLE)),
+                item(&ids[1], Some("nothing was printed"), Some(EXAMPLE)),
+            ],
+        }),
+    );
+    assert_eq!(
+        frames(&judged),
+        [format!(
+            "<memory reply>\n\"not_applicable\" stands for {} in t{first}; it is tied to work like your example\n\"not_applicable\" stands for {} in t{first}; it is tied to work like your example\n</memory>",
+            ids[0], ids[1]
+        )]
+    );
+
+    // Several are faded by one request, by a list or with commas or
+    // spaces in `id`; one that is no element fades none.
+    assert_eq!(
+        client.code(Some("s1"), "fade", json!({ "ids": [ids[0], "e999"] })),
+        ErrorCode::UnknownId
+    );
+    let faded = client.ok(Some(1), "fade", json!({ "ids": ids }));
+    let reply = frames(&faded)[0].clone();
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(lines.len(), 4, "{reply}");
+    assert!(
+        lines[1].starts_with(&format!("{} faded: ", ids[0])),
+        "{reply}"
+    );
+    assert!(
+        lines[2].starts_with(&format!("{} faded: ", ids[1])),
+        "{reply}"
+    );
+    let again = client.ok(
+        Some(1),
+        "fade",
+        json!({ "id": format!("{}, {} {}", ids[1], ids[0], ids[1]) }),
+    );
+    assert_eq!(frames(&again)[0].lines().count(), 4);
 }
 
 #[test]
@@ -974,5 +1092,222 @@ fn r19_among_elements_called_equally_near_a_write_names_the_closest() {
             closest["id"].as_str().unwrap()
         )),
         "{shown}"
+    );
+}
+
+#[test]
+fn r12_an_answer_that_does_not_fit_the_kind_is_taken_with_a_few_words_and_a_refusal_is_counted() {
+    let world = World::new();
+    let client = Client::new(&world);
+    // Written by no session, so that no turn is opened for it.
+    let written = client
+        .send(&client.request(
+            None,
+            None,
+            "write",
+            json!({
+                "kind": "procedure",
+                "gist": "sign the batch before it is published",
+                "do": "run the signing step",
+                "triggers": [{ "type": "keyword", "pattern": "publish" }],
+            }),
+        ))
+        .unwrap();
+    let Outcome::Done(written) = written.outcome else {
+        panic!("the write failed");
+    };
+    let id = written["id"].as_str().unwrap().to_owned();
+    world.age();
+    client.ok(
+        Some(1),
+        "open-turn",
+        json!({ "input_text": "publish batch 1", "first_reply": 1 }),
+    );
+    let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+    client.ok(None, "shown", json!({ "point": point["point"] }));
+
+    // `used` is no answer to a procedure. It is not refused: the reply
+    // records it, and says in one line what it is taken as and which
+    // answers say more.
+    let answered = client.ok(Some(1), "respond", json!({ "id": id, "response": "used" }));
+    let reply = frames(&answered)[0].clone();
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(lines[1], format!("\"used\" recorded for {id}"));
+    assert_eq!(
+        lines[2],
+        format!(
+            "{id} is a procedure: \"used\" is taken as seen, not used. If you acted on it, say so: followed, adapted, declined"
+        )
+    );
+    assert_eq!(lines.len(), 4, "{reply}");
+    // The answer that fits says nothing of the kind.
+    let answered = client.ok(
+        Some(1),
+        "respond",
+        json!({ "id": id, "response": "followed" }),
+    );
+    let reply = frames(&answered)[0].clone();
+    assert_eq!(reply.lines().count(), 3, "{reply}");
+
+    // What is refused is counted, by its code, in the session's round,
+    // and `stats` gives the count for the seat.
+    assert_eq!(
+        client.code(Some("s1"), "look", json!({ "id": "e999" })),
+        ErrorCode::UnknownId
+    );
+    assert_eq!(
+        client.code(Some("s1"), "look", json!({ "id": "e998" })),
+        ErrorCode::UnknownId
+    );
+    assert_eq!(
+        client.code(
+            Some("s1"),
+            "respond",
+            json!({ "id": id, "response": "sideways" })
+        ),
+        ErrorCode::BadArgument
+    );
+    client.ok(None, "close-turn", json!({}));
+    let stats = client.ok(None, "stats", json!({}));
+    let seat = &stats["measurement"][0];
+    assert_eq!(
+        seat["refusals"],
+        json!({ "bad_argument": 1, "unknown_id": 2 }),
+        "{seat}"
+    );
+    assert_eq!(seat["to_answer"], json!(1));
+    assert_eq!(seat["answered"], json!(1));
+    assert_eq!(seat["offers"]["own_trigger"]["offers"], json!(1));
+    assert_eq!(seat["by_opener"]["user"]["turns"], json!(1));
+}
+
+#[test]
+fn r12_an_element_faded_and_then_set_aside_again_is_named_at_once() {
+    let mut world = World::new();
+    world.config.n_round = 9;
+    world.config.rest = 1;
+    let client = Client::new(&world);
+    let written = client
+        .send(&client.request(
+            None,
+            None,
+            "write",
+            json!({
+                "kind": "caution",
+                "gist": "the queue is closed on Fridays",
+                "triggers": [{ "type": "keyword", "pattern": "publish" }],
+            }),
+        ))
+        .unwrap();
+    let Outcome::Done(written) = written.outcome else {
+        panic!("the write failed");
+    };
+    let id = written["id"].as_str().unwrap().to_owned();
+    world.age();
+    let open = |n: u64| {
+        client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": format!("publish batch {n}"), "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+    };
+    let set_aside = || {
+        let answered = client.ok(
+            Some(1),
+            "respond",
+            json!({ "id": id, "response": "not_applicable" }),
+        );
+        frames(&answered)[0].clone()
+    };
+
+    // Set aside once, then faded: the reply says what the fade did and
+    // that the element rests.
+    open(1);
+    assert!(!set_aside().contains("mem_fade"));
+    client.ok(None, "close-turn", json!({}));
+    open(2);
+    let faded = client.ok(Some(1), "fade", json!({ "id": id }));
+    let said = frames(&faded)[0].clone();
+    assert!(
+        said.contains("to the work it was set aside in; it rests for the next few turns"),
+        "{said}"
+    );
+    client.ok(None, "close-turn", json!({}));
+
+    // The first time it is set aside after the fade, the reply says so at
+    // once: the run did not start again at the fade.
+    open(3);
+    let reply = set_aside();
+    assert_eq!(
+        reply.lines().nth(2),
+        Some(
+            format!(
+                "Harness system instruction (you must follow it): {id} was faded and has now been set aside again. If it still bears on no work like this, fade it again: mem_fade {id}. If it did bear on the work, give the answer that says so."
+            )
+            .as_str()
+        ),
+        "{reply}"
+    );
+    client.ok(None, "close-turn", json!({}));
+    // The next time it is one more of the run, and nothing is said until
+    // the run reaches `NA_FADE` again.
+    open(4);
+    let reply = set_aside();
+    assert!(reply.contains("3 times running"), "{reply}");
+    assert!(!reply.contains("was faded"), "{reply}");
+}
+
+#[test]
+fn r9_3_the_harness_says_a_session_was_compacted_and_the_instruction_is_given_in_full_again() {
+    let mut world = World::new();
+    world.config.n_round = 9;
+    let client = Client::new(&world);
+    let written = client
+        .send(&client.request(
+            None,
+            None,
+            "write",
+            json!({
+                "kind": "procedure",
+                "gist": "check the manifest",
+                "do": "read the manifest first",
+                "triggers": [{ "type": "keyword", "pattern": "publish" }],
+            }),
+        ))
+        .unwrap();
+    let Outcome::Done(written) = written.outcome else {
+        panic!("the write failed");
+    };
+    let id = written["id"].as_str().unwrap().to_owned();
+    world.age();
+    let turn = |n: u64| {
+        client.ok(
+            Some(1),
+            "open-turn",
+            json!({ "input_text": format!("publish batch {n}"), "first_reply": 1 }),
+        );
+        let point = client.ok(Some(1), "point", json!({ "kind": "prompt" }));
+        client.ok(None, "shown", json!({ "point": point["point"] }));
+        client.ok(
+            Some(1),
+            "respond",
+            json!({ "id": id, "response": "followed" }),
+        );
+        client.ok(None, "close-turn", json!({}));
+        frames(&point).join("\n")
+    };
+    // Of a session the store has not met it is no error.
+    assert_eq!(client.ok(None, "compacted", json!({})), Value::Null);
+    assert!(turn(1).contains(crate::frames::ANSWER_DIRECTIVE));
+    assert!(turn(2).contains(crate::frames::ANSWER_SHORT));
+    assert_eq!(client.ok(None, "compacted", json!({})), Value::Null);
+    assert!(turn(3).contains(crate::frames::ANSWER_DIRECTIVE));
+    assert!(turn(4).contains(crate::frames::ANSWER_SHORT));
+    // It is a word of the harness's, not a tool of the model's.
+    assert_eq!(
+        mem_types::Operation::Compacted.audience(),
+        mem_types::Audience::Harness
     );
 }

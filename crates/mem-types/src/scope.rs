@@ -188,6 +188,15 @@ pub struct ViewFields {
     /// Answers of `not_applicable` one after the other.
     #[serde(default, skip_serializing_if = "crate::records::is_no_count")]
     pub na_run: u64,
+    /// Whether such a run was shown to the model to look back at.
+    #[serde(default, skip_serializing_if = "crate::records::is_false")]
+    pub na_warned: bool,
+    /// What the run stood at when the element was last faded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub na_faded: Option<u64>,
+    /// The situations it is tied to by an example, not yet met.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supposed: Vec<NodeId>,
     /// 0, 1 or 2.
     pub salience: u8,
     /// Called occasions since salience last changed.
@@ -240,6 +249,9 @@ impl ViewFields {
             flag_strength: node.flag_strength,
             cooled_n: node.cooled_n,
             na_run: node.na_run,
+            na_warned: node.na_warned,
+            na_faded: node.na_faded,
+            supposed: node.supposed.clone(),
             salience: node.salience,
             sal_n: node.sal_n,
             sal_seen: node.sal_seen.clone(),
@@ -276,6 +288,9 @@ impl ViewFields {
         node.flag_strength = self.flag_strength;
         node.cooled_n = self.cooled_n;
         node.na_run = self.na_run;
+        node.na_warned = self.na_warned;
+        node.na_faded = self.na_faded;
+        node.supposed.clone_from(&self.supposed);
         node.salience = self.salience;
         node.sal_n = self.sal_n;
         node.sal_seen.clone_from(&self.sal_seen);

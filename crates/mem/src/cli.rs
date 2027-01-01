@@ -30,14 +30,20 @@ For the model (each is also a tool of the tool server):
   mem search WORDS... [--mode plain|cover|exact] [--page N]
   mem respond ID[,ID...] RESPONSE [--note TEXT] [--rounds N] [--trigger TYPE:PATTERN]
   mem revise ID [any field of write except --kind]
-  mem fade ID
+  mem fade ID[,ID...]
   mem list [--page N]
   mem pending
   mem rate worse|usual|better
-  mem amend ID RESPONSE NOTE... [--turn tN]   judge an answer the memory showed
-                                        you to look back at: the answer that was
-                                        true, and what you did or why it had no
-                                        bearing
+  mem amend ID RESPONSE NOTE... [--turn tN] [--when TEXT]
+                                        judge an answer the memory showed you to
+                                        look back at: the answer that was true,
+                                        and what you did about it. With
+                                        not_applicable: why it had no bearing,
+                                        and --when, an example of work it would
+                                        bear on
+  mem amend --response RESPONSE --item JSON...
+                                        several that take the same answer, each
+                                        {\"id\", \"turn\", \"note\", \"when\"}
   mem index PATH [--remove]
   mem idle begin|next|keep ID|end
   mem scope [use [NAME]...]             the scopes this session loads; use with no
@@ -58,7 +64,7 @@ For the harness:
   mem close-turn
   mem end-session
   mem idle run | mem idle due
-  mem hook prompt|pre-tool|post-tool|post-tool-failure|stop|session-end
+  mem hook prompt|pre-tool|post-tool|post-tool-failure|stop|session-end|compacted
                                                          (reads the hook's input)
   mem mcp                                                (the tool server)
 
@@ -408,6 +414,15 @@ fn ask(op: Operation, mut args: Value) -> i32 {
             crate::files::test_checks(&asked, home.config.doc_max, home.config.regex_max);
     }
     let outcome = client.ask(&caller, op.as_str(), args);
+    // A command that is answered with the lines of a point prints them
+    // itself: the point is confirmed shown (section 9.4). `mem point` is
+    // the client's own request, confirmed by `mem shown`.
+    if op != Operation::Point
+        && let Ok(Ok(result)) = &outcome
+        && let Some(point) = result["point"].as_str()
+    {
+        let _ = client.ask(&caller, "shown", json!({ "point": point }));
+    }
     client.bye();
     match outcome {
         Err(error) => {
@@ -542,6 +557,63 @@ mod tests {
         let args =
             arguments(Operation::Index, &words(&["notes/a.md", "--remove"])).expect("arguments");
         assert_eq!(args, json!({ "path": "notes/a.md", "remove": true }));
+    }
+
+    #[test]
+    fn r30_3_several_are_judged_or_faded_from_the_command_line() {
+        // One answer judged, by place, with its example by name.
+        let args = arguments(
+            Operation::Amend,
+            &words(&[
+                "e3",
+                "not_applicable",
+                "no",
+                "release",
+                "here",
+                "--turn",
+                "t44",
+                "--when",
+                "a release is cut",
+            ]),
+        )
+        .expect("arguments");
+        assert_eq!(
+            args,
+            json!({
+                "id": "e3",
+                "response": "not_applicable",
+                "note": "no release here",
+                "turn": "t44",
+                "when": "a release is cut",
+            })
+        );
+        // Several, each an item given as JSON.
+        let args = arguments(
+            Operation::Amend,
+            &words(&[
+                "--response",
+                "used",
+                "--item",
+                r#"{"id":"e3","turn":"t44","note":"held it"}"#,
+                "--item",
+                r#"{"id":"e7","note":"checked it"}"#,
+            ]),
+        )
+        .expect("arguments");
+        assert_eq!(
+            args,
+            json!({
+                "response": "used",
+                "items": [
+                    { "id": "e3", "turn": "t44", "note": "held it" },
+                    { "id": "e7", "note": "checked it" },
+                ],
+            })
+        );
+        assert!(arguments(Operation::Amend, &words(&["--item", "e3"])).is_err());
+        // Several to fade: every word that is left is the ids.
+        let args = arguments(Operation::Fade, &words(&["e3", "e7"])).expect("arguments");
+        assert_eq!(args, json!({ "id": "e3 e7" }));
     }
 
     #[test]

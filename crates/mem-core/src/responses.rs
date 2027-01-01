@@ -9,14 +9,15 @@
 //! kept in the occasion record; no rule reads it.
 
 use crate::Env;
+use crate::attribution::unused_answer;
 use crate::records::open_fetched;
 use crate::rows;
 use crate::transaction::IdPool;
 use crate::triggers::{action_paths, fired_by_action, glob_match};
 use mem_types::{
-    ActionRecord, Check, CheckSpec, Complied, Confidence, ElementKind, ElementNode, ElementState,
-    ElementVersion, ErrorCode, Expect, MemError, MemResult, NodeId, OccasionId, OccasionRecord,
-    Response, RestRow, RoundNo, SessionRow, TurnRow, Txn,
+    ActionRecord, Check, CheckSpec, CommandId, Complied, Confidence, ElementKind, ElementNode,
+    ElementState, ElementVersion, ErrorCode, Expect, ExposureDetail, MemError, MemResult, NodeId,
+    OccasionId, OccasionRecord, Response, RestRow, RoundNo, SessionRow, TurnRow, Txn,
 };
 
 /// A response as given.
@@ -35,6 +36,8 @@ pub struct ResponseInput {
     pub step: Option<u64>,
     /// How many elements the one response answers.
     pub together: u32,
+    /// The command that gives the response, where it is logged.
+    pub call: Option<CommandId>,
 }
 
 /// Whether a response applies to a kind of element (section 12, the table).
@@ -77,8 +80,9 @@ pub fn normal_note(note: Option<&str>) -> Option<String> {
 /// as for any command that names it. Gives the occasion.
 ///
 /// The effect by response is the table of section 12. A response that does
-/// not apply to the element's kind is recorded as given and releases the
-/// occasion; it changes no state and gives no rest. `revise` makes its new
+/// not apply to the element's kind is recorded as given, releases the
+/// occasion and is taken as seen, not used: it changes no state, and the
+/// element rests as one set aside does. `revise` makes its new
 /// version in the `versions` module; here it is recorded and releases.
 pub fn apply_response(
     txn: &mut dyn Txn,
@@ -114,8 +118,11 @@ pub fn apply_response(
             })?
         }
     };
+    // What the occasion said before this answer, where it had one.
+    let was_unused = crate::attribution::unused(&occasion);
     occasion.response = Some(input.response);
     occasion.answered_with = input.together.max(1);
+    occasion.answered_by = input.call;
     occasion.released = true;
     // Shown and answered: the showing reached the model.
     occasion.provisional = None;
@@ -130,14 +137,62 @@ pub fn apply_response(
     }
     // Any response clears `insistent`, a bare one included.
     row.insistent = false;
-    // How many times running it has been answered as having no bearing.
-    row.na_run = if input.response == Response::NotApplicable {
+    // An answer that does not fit the element's kind is recorded as it
+    // was given and taken as seen, not used (section 12): it is refused
+    // nowhere, and it says nothing of what was done.
+    let fits = applies_to(input.response, row.kind);
+    occasion.misfit = !fits;
+    // Not used: set aside as having no bearing, or seen and no more.
+    let unused = !fits || unused_answer(input.response);
+    // How many times running it has been answered so.
+    row.na_run = if unused {
         row.na_run.saturating_add(1)
     } else {
+        // The run is over, and with it what a fade noted of it.
+        row.na_faded = None;
         0
     };
-    if applies_to(input.response, row.kind) && row.state.is_live() {
+    // Faded earlier in this very turn and now set aside: the two are one
+    // act, in whichever order the calls arrived (section 12). The fade
+    // answered the run as this answer leaves it.
+    if unused
+        && row.na_faded.is_some()
+        && txn
+            .exposures_of_turn(turn.number)?
+            .iter()
+            .any(|held| matches!(&held.detail, ExposureDetail::Fade(fade) if fade.node == node))
+    {
+        row.na_faded = Some(row.na_run);
+    }
+    // After a warning (section 12): the element's run of such answers was
+    // shown to the model to look back at, it neither judged the answer
+    // nor faded the element, and now answers it so again together with
+    // others. That is no acknowledgement, and it gives no rest.
+    let again = unused && row.na_warned && u64::from(input.together) >= config.batch;
+    if !unused {
+        row.na_warned = false;
+    }
+    occasion.unrested = again;
+    if again {
+        txn.delete_rest(node, &session.id)?;
+        if let Some(mut round) = txn.round(turn.round)? {
+            round.answers_unrested = round.answers_unrested.saturating_add(1);
+            txn.put_round(&round)?;
+        }
+    }
+    if !fits && row.state.is_live() {
+        // Seen: it rests as one set aside does, and nothing else of the
+        // answer is carried out.
+        if !again {
+            txn.put_rest(&RestRow {
+                node,
+                session: session.id.clone(),
+                rest_until: session.turn_count.saturating_add(config.rest),
+            })?;
+        }
+    } else if row.state.is_live() {
         match input.response {
+            Response::NotApplicable | Response::Note if again => {}
             // Weighed, and no part of the work in hand: it rests while that
             // work goes on calling it.
             Response::Note | Response::Used | Response::Declined | Response::NotApplicable => {
@@ -162,6 +217,17 @@ pub fn apply_response(
             }
             Response::Followed | Response::Adapted | Response::Revise => {}
         }
+    }
+    // An answer given again in the turn, this time as one that says the
+    // element was used: the rest the earlier answer gave ends with it.
+    if was_unused
+        && !unused
+        && matches!(
+            input.response,
+            Response::Followed | Response::Adapted | Response::Revise
+        )
+    {
+        txn.delete_rest(node, &session.id)?;
     }
     txn.put_element_node(&row)?;
     txn.put_occasion(&occasion)?;

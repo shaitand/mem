@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Michael Fread
 
-//! Looking back at answers (SPEC.md section 14.1). Before a round is
-//! rated the model is shown those of its answers in the round that the
-//! memory has reason to doubt, and judges each: it gives the answer that
-//! was true, with a word on why. The round is then learned from by the
-//! answers as they stand. Nothing here stops an action or refuses an
-//! answer: the model is asked, and what it says is taken.
+//! Looking back at answers (SPEC.md sections 14.1 and 14.2). Before a
+//! round is rated the model is shown those of its answers in the round
+//! that the memory has reason to doubt, and judges them: it gives the
+//! answer that was true, with a word on each. The round is then learned
+//! from by the answers as they stand. Nothing here stops an action or
+//! refuses an answer: the model is asked, and what it says is taken.
+//!
+//! One answer given to several elements is doubted for nothing by itself.
+//! What is doubted is what was observed, and a pattern: the same elements
+//! answered `not_applicable` together time after time.
 
 use crate::Env;
+use crate::attribution::{unused, unused_answer};
+use crate::context::{context_vector, situation_nearness};
+use crate::context_text::{ContextText, input_part};
 use crate::frames::one_line;
 use crate::records::open_fetched;
-use crate::responses::applies_to;
+use crate::responses::{applies_to, normal_note};
 use crate::rows;
 use crate::transaction::IdPool;
 use mem_types::{
-    Complied, ElementKind, ErrorCode, IdRef, MemError, MemResult, NodeId, OccasionRecord, Response,
-    RoundRow, SessionRow, TurnNo, TurnRow, Txn,
+    CommandId, Complied, ElementKind, ElementNode, EmbedUse, ErrorCode, IdKind, IdRef, JudgedAt,
+    MeaningVector, MemError, MemResult, NodeId, OccasionRecord, Response, RoundRow, SessionRow,
+    SituationRow, TurnNo, TurnRow, Txn,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Why the memory doubts an answer.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,10 +39,23 @@ pub enum Reason {
         /// The tool of that action.
         tool: String,
     },
+    /// Given by one response with an answer that what was done next did
+    /// not bear out.
+    With {
+        /// That other element, as it is printed.
+        other: String,
+    },
+    /// `not_applicable`, this many times one after the other, given by
+    /// one response with others answered so as often: the pattern.
+    Pattern {
+        /// The element's run of such answers.
+        run: u64,
+        /// How many elements of that response make the pattern, this one
+        /// counted.
+        of: u32,
+    },
     /// `not_applicable`, this many times one after the other.
     Run(u64),
-    /// `not_applicable`, given to this many elements by one response.
-    Together(u32),
 }
 
 impl Reason {
@@ -44,9 +65,16 @@ impl Reason {
         match self {
             Reason::CheckNotMet => 0,
             Reason::ActedOnIt { .. } => 1,
-            Reason::Run(_) => 2,
-            Reason::Together(_) => 3,
+            Reason::With { .. } => 2,
+            Reason::Pattern { .. } => 3,
+            Reason::Run(_) => 4,
         }
+    }
+
+    /// Whether the answer is doubted for how often or how the element was
+    /// answered, and for nothing seen in the turn.
+    pub fn is_counted(&self) -> bool {
+        self.rank() >= 3
     }
 }
 
@@ -81,13 +109,17 @@ impl Doubt {
                 "you answered {answer}; after it, in that turn, you used {} on what its own trigger names",
                 one_line(tool)
             ),
+            Reason::With { other } => format!(
+                "you answered {answer} in one call with {other}, and what you did next did not bear that answer out"
+            ),
+            Reason::Pattern { run, of } => format!(
+                "you answered {answer}, now {run} times running, in one call with {} others answered so time after time",
+                of.saturating_sub(1)
+            ),
             Reason::Run(run) => format!(
-                "you answered {answer}, now {run} times running; if that is true, fade it: mem_fade {}",
+                "you answered {answer}, now {run} times running; fade it if it bears on no work like this (mem_fade {}), or say when it would",
                 self.id
             ),
-            Reason::Together(count) => {
-                format!("you answered {answer} to {count} elements in one call")
-            }
         };
         format!(
             "{} {} {}: {} | {why}",
@@ -97,6 +129,17 @@ impl Doubt {
             one_line(&self.gist)
         )
     }
+}
+
+/// The elements a pattern names, in the order of the list, each once.
+pub fn pattern_ids(found: &[Doubt]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for doubt in found {
+        if matches!(doubt.reason, Reason::Pattern { .. }) && !ids.contains(&doubt.id) {
+            ids.push(doubt.id.clone());
+        }
+    }
+    ids
 }
 
 /// The session's round that is open, if it has one.
@@ -129,16 +172,16 @@ fn answered(
     Ok(found)
 }
 
-/// Why the memory doubts an answer, if it does.
-fn reason_of(
+/// What the turn itself showed against an answer, taken as `given`: the
+/// check of a `followed` that was not met, or an action made after a
+/// `not_applicable` on what the element's own trigger names.
+fn observed(
     txn: &dyn Txn,
-    env: &Env<'_>,
     turn: TurnNo,
     occasion: &OccasionRecord,
-    na_run: u64,
+    given: Option<Response>,
 ) -> MemResult<Option<Reason>> {
-    let config = env.config;
-    Ok(match occasion.response {
+    Ok(match given {
         Some(Response::Followed) if occasion.complied == Complied::No => Some(Reason::CheckNotMet),
         Some(Response::NotApplicable) => {
             // The governed action, where it is a later one than the
@@ -152,18 +195,35 @@ fn reason_of(
                     .filter(|action| occasion.point.is_none() || action.point != occasion.point),
                 None => None,
             };
-            if let Some(action) = later_action {
-                Some(Reason::ActedOnIt { tool: action.name })
-            } else if na_run >= config.na_fade {
-                Some(Reason::Run(na_run))
-            } else if u64::from(occasion.answered_with) >= config.batch {
-                Some(Reason::Together(occasion.answered_with))
-            } else {
-                None
-            }
+            later_action.map(|action| Reason::ActedOnIt { tool: action.name })
         }
         _ => None,
     })
+}
+
+/// One answer of the round with what is known of it.
+struct Answer {
+    turn: TurnNo,
+    occasion: OccasionRecord,
+    /// The element, where it is live.
+    node: Option<ElementNode>,
+    /// What the turn showed against the answer as it was first given.
+    seen: Option<Reason>,
+}
+
+impl Answer {
+    /// Whether the model looked back at the answer and left it standing.
+    fn upheld(&self) -> bool {
+        self.occasion.judged && self.occasion.amended_from.is_none()
+    }
+}
+
+/// Whether an element's run of answers that say it was not used is one to
+/// look back at (section 14.1): `NA_FADE` or more, and grown since the
+/// element was last faded. A fade answers the run as it stood; the
+/// element set aside again after it is doubted at once.
+pub fn run_doubted(config: &mem_types::Config, node: &ElementNode) -> bool {
+    node.na_run >= config.na_fade && node.na_faded.is_none_or(|at| node.na_run > at)
 }
 
 /// The answers of the session's open round that the memory has reason to
@@ -175,39 +235,110 @@ pub fn doubts(txn: &dyn Txn, env: &Env<'_>, session: &SessionRow) -> MemResult<V
     let Some(round) = open_round(txn, session)? else {
         return Ok(Vec::new());
     };
+    let config = env.config;
+    let mut answers: Vec<Answer> = Vec::new();
+    for (turn, occasion) in answered(txn, session, &round, false)? {
+        let node = txn
+            .element_node(occasion.node)?
+            .filter(|node| node.state.is_live());
+        let first = occasion.amended_from.or(occasion.response);
+        let seen = observed(txn, turn, &occasion, first)?;
+        answers.push(Answer {
+            turn,
+            occasion,
+            node,
+            seen,
+        });
+    }
+    answers.sort_by_key(|answer| (std::cmp::Reverse(answer.turn), answer.occasion.id));
+    // The answers each response gave, by the command that gave them.
+    let mut by_call: BTreeMap<CommandId, Vec<usize>> = BTreeMap::new();
+    for (at, answer) in answers.iter().enumerate() {
+        if let Some(call) = answer.occasion.answered_by {
+            by_call.entry(call).or_default().push(at);
+        }
+    }
+    let none: Vec<usize> = Vec::new();
+    let mates = |at: usize| {
+        answers[at]
+            .occasion
+            .answered_by
+            .and_then(|call| by_call.get(&call))
+            .unwrap_or(&none)
+    };
     let mut found: Vec<Doubt> = Vec::new();
     // Elements whose latest answer has been judged: a count is doubted
     // once, at the latest answer, and that doubt is then settled.
     let mut settled: BTreeSet<NodeId> = BTreeSet::new();
-    let mut answers = answered(txn, session, &round, false)?;
-    answers.sort_by_key(|(turn, occasion)| (std::cmp::Reverse(*turn), occasion.id));
-    for (turn, occasion) in answers {
-        if occasion.judged {
-            settled.insert(occasion.node);
+    for (at, answer) in answers.iter().enumerate() {
+        if answer.occasion.judged {
+            settled.insert(answer.occasion.node);
             continue;
         }
-        let Some(node) = txn.element_node(occasion.node)? else {
+        let Some(node) = &answer.node else {
             continue;
         };
-        if !node.state.is_live() {
-            continue;
-        }
-        let Some(reason) = reason_of(txn, env, turn, &occasion, node.na_run)? else {
+        let stands_aside = unused(&answer.occasion);
+        let reason = if let Some(seen) = &answer.seen {
+            Some(seen.clone())
+        } else if let Some(other) = mates(at)
+            .iter()
+            .map(|mate| &answers[*mate])
+            .filter(|mate| mate.occasion.node != node.node)
+            .filter(|mate| mate.seen.is_some() && !mate.upheld())
+            .min_by_key(|mate| mate.occasion.node)
+        {
+            // One act of judgment gave them all, and it was shown wrong
+            // for one of them.
+            let other = match txn.element_node(other.occasion.node)? {
+                Some(row) => IdRef::Element(rows::current_version(txn, &row)?.id).to_string(),
+                None => IdRef::Element(other.occasion.element).to_string(),
+            };
+            Some(Reason::With { other })
+        } else if stands_aside && run_doubted(config, node) {
+            // The pattern: given together with others that were also
+            // answered so time after time.
+            let mut together: BTreeSet<NodeId> = BTreeSet::new();
+            if u64::from(answer.occasion.answered_with) >= config.batch {
+                for mate in mates(at).iter().map(|mate| &answers[*mate]) {
+                    if unused(&mate.occasion)
+                        && mate
+                            .node
+                            .as_ref()
+                            .is_some_and(|row| run_doubted(config, row))
+                    {
+                        together.insert(mate.occasion.node);
+                    }
+                }
+            }
+            let of = u32::try_from(together.len()).unwrap_or(u32::MAX);
+            if u64::from(of) >= config.batch {
+                Some(Reason::Pattern {
+                    run: node.na_run,
+                    of,
+                })
+            } else {
+                Some(Reason::Run(node.na_run))
+            }
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
             continue;
         };
-        if reason.rank() >= 2
+        if reason.is_counted()
             && (settled.contains(&node.node) || found.iter().any(|doubt| doubt.node == node.node))
         {
             continue;
         }
-        let version = rows::current_version(txn, &node)?;
+        let version = rows::current_version(txn, node)?;
         found.push(Doubt {
             id: IdRef::Element(version.id).to_string(),
             node: node.node,
-            turn,
+            turn: answer.turn,
             kind: node.kind,
             gist: version.gist.clone(),
-            answer: occasion.response.unwrap_or(Response::NotApplicable),
+            answer: answer.occasion.response.unwrap_or(Response::NotApplicable),
             reason,
         });
     }
@@ -221,9 +352,48 @@ pub fn doubts(txn: &dyn Txn, env: &Env<'_>, session: &SessionRow) -> MemResult<V
     Ok(found)
 }
 
+/// Marks the elements whose answers were shown for a count: from here an
+/// answer of `not_applicable` given to one of them together with others
+/// gives it no rest (section 12, "After a warning"). `shown` is the lines
+/// printed; every element a pattern names is marked, printed or not.
+pub fn mark_warned(txn: &mut dyn Txn, found: &[Doubt], shown: usize) -> MemResult<()> {
+    for (at, doubt) in found.iter().enumerate() {
+        let named = matches!(doubt.reason, Reason::Pattern { .. });
+        if !doubt.reason.is_counted() || (at >= shown && !named) {
+            continue;
+        }
+        if let Some(mut row) = txn.element_node(doubt.node)?
+            && !row.na_warned
+        {
+            row.na_warned = true;
+            txn.put_element_node(&row)?;
+        }
+    }
+    Ok(())
+}
+
+/// One answer to judge.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Judging<'a> {
+    /// The element.
+    pub node: NodeId,
+    /// The turn of the answer; with none, the element's latest answer in
+    /// the round, one not yet judged before one that is.
+    pub of_turn: Option<TurnNo>,
+    /// What the model did about the element in that turn, or why it had
+    /// no bearing on that work.
+    pub note: Option<&'a str>,
+    /// With `not_applicable`: an example of work it would bear on.
+    pub when: Option<&'a str>,
+    /// The meaning vector of that example, where it has one.
+    pub when_vector: Option<&'a MeaningVector>,
+}
+
 /// What a judgment did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Judgment {
+    /// The element judged.
+    pub node: NodeId,
     /// The turn of the answer judged.
     pub turn: TurnNo,
     /// The answer as it stood.
@@ -233,13 +403,15 @@ pub struct Judgment {
     /// How many times running the element stands answered
     /// `not_applicable`.
     pub na_run: u64,
+    /// The situation the example given stands for, where one was found
+    /// or made.
+    pub toward: Option<NodeId>,
 }
 
 /// The answers a judgment may give: judgments of what was done. `later`
 /// and `resolve` change what happens next, and are given to the element
 /// itself when it is offered.
-const JUDGMENTS: [Response; 6] = [
-    Response::Note,
+const JUDGMENTS: [Response; 5] = [
     Response::Used,
     Response::Followed,
     Response::Adapted,
@@ -251,33 +423,104 @@ fn refuse(message: impl Into<String>) -> MemError {
     MemError::refused(ErrorCode::BadArgument, message)
 }
 
+/// The meaning of an example of when an element would apply (section
+/// 14.2): its text as a context text with no action part, and the vector
+/// of that. It may wait on a configured server, so it is made before the
+/// judgment's transaction begins.
+pub fn example_meaning(env: &Env<'_>, example: &str) -> Option<MeaningVector> {
+    let text = ContextText {
+        input: input_part(env.config, example),
+        action: String::new(),
+    };
+    context_vector(env, &text, EmbedUse::Point).0
+}
+
+/// The situation an example stands for (section 14.2): the stored
+/// situation nearest it where that nearness is at least `SIT_REUSE`,
+/// otherwise a new one made from the example's words. Nothing with no
+/// calibration, or while a recompute is owed.
+fn supposed_situation(
+    txn: &mut dyn Txn,
+    env: &Env<'_>,
+    ids: &mut IdPool<'_>,
+    example: &str,
+    vector: &MeaningVector,
+) -> MemResult<Option<NodeId>> {
+    let wide = rows::store_wide(txn, env.config)?;
+    let Some(calibration) = rows::calibration_in_use(txn, env, &wide)? else {
+        return Ok(None);
+    };
+    let Some(near) = situation_nearness(txn, env, &calibration, &wide, vector)? else {
+        return Ok(None);
+    };
+    let mut nearest: Option<(NodeId, f64)> = None;
+    for (node, nearness) in near {
+        // In order of id, so the lower id is kept where two are equally near.
+        if nearest.is_none_or(|(_, best)| nearness > best) {
+            nearest = Some((node, nearness));
+        }
+    }
+    if let Some((node, nearness)) = nearest
+        && nearness >= env.config.sit_reuse
+    {
+        return Ok(Some(node));
+    }
+    let node = NodeId(ids.take(IdKind::Node)?);
+    let now = wide.now();
+    txn.put_situation(&SituationRow {
+        id: node,
+        input_text: input_part(env.config, example),
+        action_text: String::new(),
+        vector: Some(vector.clone()),
+        created: now,
+        last_attended: now,
+    })?;
+    Ok(Some(node))
+}
+
+/// The call that judges (section 14.1): whose it is, the turn it was made
+/// in and the step there, where a turn is open, and the one answer it
+/// gives to every answer it names.
+#[derive(Debug, Clone, Copy)]
+pub struct JudgedBy<'a> {
+    /// The session.
+    pub session: &'a SessionRow,
+    /// The turn the session has open.
+    pub open: Option<&'a TurnRow>,
+    /// The answer given.
+    pub response: Response,
+    /// The step of the call in that turn.
+    pub step: Option<u64>,
+}
+
 /// `mem amend` (section 14.1): the model's judgment of an answer it gave
-/// earlier in the session's open round. `of_turn` names the turn of the
-/// answer; with none it is the element's latest answer in the round, one
-/// not yet judged before one that is. The answer given replaces the one
+/// earlier in the session's open round. The answer given replaces the one
 /// that stood, which is kept as `amended_from`; the same answer given
 /// again leaves it standing. Either way the occasion is marked judged and
 /// takes the note.
 ///
 /// An answer changed from `not_applicable` ends the rest that answer gave
 /// in the session, where no later answer of the round gave one, and ends
-/// the element's run of such answers. In an open turn the element gets an
-/// occasion there if it has none, as for any command that names it; what
-/// its attention adds to other entries goes to the context of the turn
-/// judged.
-#[allow(clippy::too_many_arguments)]
+/// the element's run of such answers. One judged `not_applicable` carries
+/// an example of when the element would apply; in an open turn the
+/// situation that example stands for is found or made, and the element is
+/// tied to it at the round close by the thought the judgment took
+/// (section 14.2). In an open turn the element gets an occasion there if
+/// it has none, as for any command that names it.
 pub fn judge(
     txn: &mut dyn Txn,
     env: &Env<'_>,
     ids: &mut IdPool<'_>,
-    session: &SessionRow,
-    open: Option<&TurnRow>,
-    node: NodeId,
-    of_turn: Option<TurnNo>,
-    response: Response,
-    note: Option<&str>,
-    step: Option<u64>,
+    by: &JudgedBy<'_>,
+    item: &Judging<'_>,
 ) -> MemResult<Judgment> {
+    let JudgedBy {
+        session,
+        open,
+        response,
+        step,
+    } = *by;
+    let node = item.node;
     let mut row = txn
         .element_node(node)?
         .ok_or_else(|| MemError::refused(ErrorCode::UnknownId, "no element has that id"))?;
@@ -293,12 +536,26 @@ pub fn judge(
             fit.join(", ")
         )));
     }
-    let note = note
-        .map(str::trim)
-        .filter(|note| !note.is_empty())
-        .ok_or_else(|| {
-            refuse("give a `note`: what you did about it, or why it had no bearing on that work")
-        })?;
+    let aside = response == Response::NotApplicable;
+    fn filled(text: Option<&str>) -> Option<&str> {
+        text.map(str::trim).filter(|text| !text.is_empty())
+    }
+    let note = filled(item.note).ok_or_else(|| {
+        refuse(if aside {
+            "give a `note`: why it had no bearing on that work"
+        } else {
+            "give a `note`: what you did about it in that turn"
+        })
+    })?;
+    let when = if aside {
+        Some(filled(item.when).ok_or_else(|| {
+            refuse(
+                "give `when`: an example of work it would bear on. If it would bear on none, fade it instead: mem_fade",
+            )
+        })?)
+    } else {
+        None
+    };
     let mut round = open_round(txn, session)?
         .ok_or_else(|| refuse("there is no round open with answers to look back at"))?;
     // Every answer to the element in the round, in order of turn; the
@@ -309,7 +566,7 @@ pub fn judge(
         .collect();
     answers.sort_by_key(|(turn, _)| *turn);
     let earlier = |number: &TurnNo| session.open_turn != Some(*number);
-    let at = match of_turn {
+    let at = match item.of_turn {
         Some(turn) => answers
             .iter()
             .position(|(number, _)| *number == turn && earlier(number)),
@@ -322,12 +579,15 @@ pub fn judge(
         refuse("that element has no answer of yours in an earlier turn of this round")
     })?;
     // What was answered after it, the turn now open included.
-    let later: Vec<Response> = answers[at + 1..]
+    let later: Vec<(Response, bool)> = answers[at + 1..]
         .iter()
-        .filter_map(|(_, occasion)| occasion.response)
+        .filter_map(|(_, occasion)| occasion.response.map(|given| (given, occasion.misfit)))
         .collect();
     let (turn, mut occasion) = answers.swap_remove(at);
     let before = occasion.response.unwrap_or(response);
+    // Whether the answer judged said the element was not used: set aside,
+    // or seen and no more.
+    let was_unused = unused(&occasion);
     // An answer is counted at its first judgment.
     let first = !occasion.judged;
     if before == response {
@@ -337,34 +597,66 @@ pub fn judge(
     } else {
         occasion.amended_from.get_or_insert(before);
         occasion.response = Some(response);
+        // A judgment fits the element's kind.
+        occasion.misfit = false;
         if first {
             round.answers_amended = round.answers_amended.saturating_add(1);
         }
-        if before == Response::NotApplicable {
+        if was_unused && !aside {
             // It did bear on the work: the rest that answer gave ends,
             // unless a later answer gave one; and the run of such answers
             // is what has been given since.
-            let later_rest = later.iter().any(|given| {
-                matches!(
-                    given,
-                    Response::Note | Response::Used | Response::Declined | Response::NotApplicable
-                )
+            let later_rest = later.iter().any(|(given, misfit)| {
+                *misfit
+                    || matches!(
+                        given,
+                        Response::Note
+                            | Response::Used
+                            | Response::Declined
+                            | Response::NotApplicable
+                    )
             });
             if !later_rest {
                 txn.delete_rest(node, &session.id)?;
             }
-            row.na_run = later.iter().fold(0, |run, given| {
-                if *given == Response::NotApplicable {
+            row.na_run = later.iter().fold(0, |run, (given, misfit)| {
+                if *misfit || unused_answer(*given) {
                     run + 1
                 } else {
                     0
                 }
             });
+            row.na_faded = row.na_faded.map(|at| at.min(row.na_run));
         }
     }
+    // The situation the example stands for. It is found or made only in
+    // an open turn: with none, no thought is measured on the judgment and
+    // nothing would tie the element to it.
+    let toward = match (when, item.when_vector, open) {
+        (Some(example), Some(vector), Some(_)) => {
+            supposed_situation(txn, env, ids, example, vector)?
+        }
+        _ => None,
+    };
     occasion.judged = true;
     occasion.note = Some(note.to_owned());
+    occasion.when = when.map(str::to_owned);
+    occasion.toward = toward;
+    occasion.judged_at = match (open, step) {
+        (Some(open), Some(step)) => Some(JudgedAt {
+            turn: open.number,
+            step,
+        }),
+        _ => None,
+    };
     row.last_note = Some(note.to_owned());
+    // Judged: the warning of a pattern, if it had one, is answered.
+    row.na_warned = false;
+    if let Some(situation) = toward
+        && !row.supposed.contains(&situation)
+    {
+        row.supposed.push(situation);
+    }
     txn.put_occasion(&occasion)?;
     txn.put_round(&round)?;
     txn.put_element_node(&row)?;
@@ -379,9 +671,57 @@ pub fn judge(
     }
     let na_run = txn.element_node(node)?.map_or(row.na_run, |now| now.na_run);
     Ok(Judgment {
+        node,
         turn,
         before,
         after: response,
         na_run,
+        toward,
     })
+}
+
+/// Several answers judged by one command (section 14.1): one answer for
+/// all of them, a note for each, all of them or none. A note that repeats
+/// another of the same command word for word is taken, and counted.
+pub fn judge_each(
+    txn: &mut dyn Txn,
+    env: &Env<'_>,
+    ids: &mut IdPool<'_>,
+    by: &JudgedBy<'_>,
+    items: &[Judging<'_>],
+) -> MemResult<Vec<Judgment>> {
+    let session = by.session;
+    let several = items.len() > 1;
+    let mut judged = Vec::with_capacity(items.len());
+    for item in items {
+        let judgment = judge(txn, env, ids, by, item).map_err(|error| match error {
+            MemError::Refused { code, message } if several => {
+                let name = txn
+                    .element_node(item.node)
+                    .ok()
+                    .flatten()
+                    .map_or_else(String::new, |row| {
+                        format!("{}: ", IdRef::Element(row.current))
+                    });
+                MemError::refused(code, format!("{name}{message}"))
+            }
+            other => other,
+        })?;
+        judged.push(judgment);
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let same = items
+        .iter()
+        .filter_map(|item| normal_note(item.note))
+        .filter(|note| !seen.insert(note.clone()))
+        .count();
+    if same > 0
+        && let Some(mut round) = open_round(txn, session)?
+    {
+        round.notes_same = round
+            .notes_same
+            .saturating_add(u32::try_from(same).unwrap_or(u32::MAX));
+        txn.put_round(&round)?;
+    }
+    Ok(judged)
 }

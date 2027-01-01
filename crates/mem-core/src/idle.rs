@@ -774,7 +774,7 @@ fn apply_reviews(
                 node.unanswered_top = 0.0;
                 node.miss_run = 0;
                 let was_standing = node.state == ElementState::Standing;
-                mark_attended(&mut node, now, ShowingKind::Fetched);
+                mark_attended(&mut node, now, ShowingKind::Fetched, false);
                 if was_standing && kept {
                     node.state = ElementState::Standing;
                 }

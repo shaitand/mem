@@ -75,6 +75,7 @@ fn open(engine: &Engine<'_>, input: &str) -> (TurnNo, Vec<NodeId>) {
             &OpenTurn {
                 input_text: input.to_owned(),
                 first_reply: Some(1),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -745,6 +746,7 @@ fn r14_1_a_round_with_no_rating_closes_before_the_next_turn_opens() {
             &session(),
             &OpenTurn {
                 input_text: INPUT.into(),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -768,6 +770,7 @@ fn r14_1_a_round_with_no_rating_closes_before_the_next_turn_opens() {
             &session(),
             &OpenTurn {
                 input_text: INPUT.into(),
+                prompt: true,
                 ..OpenTurn::default()
             },
         )
@@ -827,7 +830,9 @@ fn r14_6_valence_marks_an_element_for_review_and_changes_no_weight() {
 
 #[test]
 fn r15_fade_undoes_what_attention_added_in_the_window_and_the_better_choice_then_comes_first() {
-    let world = world();
+    let mut world = world();
+    // The rest a fade gives is over by the next turn.
+    world.config.rest = 1;
     let old = world.element(ElementKind::Procedure, "the old way", &PUBLISH);
     let better = world.element(ElementKind::Procedure, "the better way", &PUBLISH);
     world.age();
@@ -897,8 +902,8 @@ fn r15_fade_undoes_what_attention_added_in_the_window_and_the_better_choice_then
         world.weight(better.node, better.node) > better_before.0,
         "the better way kept its own"
     );
-    // The old way is not erased: it is still called. The better one comes
-    // before it.
+    // The old way is not erased: its rest over, it is still called. The
+    // better one comes before it.
     let (_, offered) = open(&engine, INPUT);
     assert_eq!(offered, vec![better.node, old.node]);
 }
@@ -1252,6 +1257,7 @@ fn r22_1_9_a_stopped_process_does_not_end_a_session_and_silence_does() {
                 &OpenTurn {
                     input_text: INPUT.into(),
                     wall: WallMs(wall),
+                    prompt: true,
                     ..OpenTurn::default()
                 },
             )
@@ -1358,6 +1364,7 @@ fn r14_a_rating_asked_for_is_taken_while_the_same_input_goes_on() {
                 &OpenTurn {
                     input_text: INPUT.into(),
                     input_id: Some(input_id.into()),
+                    prompt: true,
                     ..OpenTurn::default()
                 },
             )

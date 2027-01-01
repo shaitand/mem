@@ -1187,10 +1187,13 @@ fn r22_4_events_left_in_the_journal_are_taken_up_before_what_comes_after_them() 
         .expect("context for the model");
     assert!(context.contains(&procedure), "{context}");
     assert!(context.contains("migration check"), "{context}");
+    // Nothing in the prompt calls it: it was written a moment ago, and is
+    // shown for recall, which asks for no answer.
     assert!(
-        context.contains("Harness system instruction (you must follow it): answer each element"),
+        context.contains("Shown for recall, no answer needed:"),
         "{context}"
     );
+    assert!(!context.contains("Harness system instruction"), "{context}");
     let opened = program.stats();
     assert_eq!(journal_of(&opened), (0, 1, 0), "{opened}");
 
@@ -3154,4 +3157,245 @@ fn r14_1_an_answer_is_shown_to_look_back_at_and_judged_through_the_program() {
     assert_eq!(seat["answers_shown"], 1, "{stats}");
     assert_eq!(seat["answers_changed"], 1, "{stats}");
     assert_eq!(seat["answers_stood"], 0, "{stats}");
+}
+
+#[test]
+fn r14_1_a_pattern_of_clearing_is_warned_of_and_answered_in_one_call_through_the_program() {
+    let program = Program::with_config("pattern", json!({ "n_round": 4 }));
+    let session = Some("s1");
+    let ids: Vec<String> = ["staging", "invoices", "backups"]
+        .iter()
+        .map(|what| {
+            id_of(
+                &program
+                    .run(
+                        None,
+                        &[
+                            "write",
+                            "--kind",
+                            "caution",
+                            "--gist",
+                            &format!("The {what} job must not run during the nightly export"),
+                            "--do",
+                            "check the export window first",
+                            "--why",
+                            "an export was corrupted once",
+                            "--trigger",
+                            "keyword:export",
+                        ],
+                    )
+                    .ok(),
+            )
+        })
+        .collect();
+    let all = ids.join(",");
+
+    // Three turns: each time the three are cleared together by one answer.
+    for n in 1..=3 {
+        program
+            .run(
+                session,
+                &[
+                    "open-turn",
+                    "--input-text",
+                    &format!("tidy the notes, part {n}"),
+                ],
+            )
+            .ok();
+        program.run(session, &["point", "prompt"]).ok();
+        let cleared = program
+            .run(session, &["respond", &all, "not_applicable"])
+            .ok();
+        assert!(!cleared.contains("no rest"), "{cleared}");
+        program.run(session, &["close-turn"]).ok();
+    }
+
+    // The turn that completes the round: one warning names the three.
+    program
+        .run(
+            session,
+            &["open-turn", "--input-text", "tidy the notes, part 4"],
+        )
+        .ok();
+    let asked = program.run(session, &["point", "prompt"]).ok();
+    assert!(
+        asked.contains(&format!(
+            "a pattern in your answers looks like clearing, not answering: {} were answered not_applicable or note together, each 3 times running or more",
+            ids.join(", ")
+        )),
+        "{asked}"
+    );
+    // Cleared together again with nothing done about it: no rest, and the
+    // reply says so in one line.
+    let again = program
+        .run(session, &["respond", &all, "not_applicable"])
+        .ok();
+    assert!(
+        again.contains(&format!(
+            "{} set aside together again after the memory doubted that; this answer gives them no rest",
+            ids.join(", ")
+        )),
+        "{again}"
+    );
+
+    // Two are judged by one call, one answer and a note for each; the
+    // third is faded with the first, by one call.
+    let item = |id: &str, note: &str| {
+        json!({
+            "id": id,
+            "turn": "t3",
+            "note": note,
+            "when": "when a job is scheduled against the export window",
+        })
+        .to_string()
+    };
+    let judged = program
+        .run(
+            session,
+            &[
+                "amend",
+                "--response",
+                "not_applicable",
+                "--item",
+                &item(&ids[0], "tidying notes starts no staging job"),
+                "--item",
+                &item(&ids[1], "no invoices were touched"),
+            ],
+        )
+        .ok();
+    for id in &ids[..2] {
+        assert!(
+            judged.contains(&format!("\"not_applicable\" stands for {id} in t3")),
+            "{judged}"
+        );
+    }
+    let faded = program
+        .run(session, &["fade", &format!("{},{}", ids[2], ids[0])])
+        .ok();
+    assert!(
+        faded.contains(&format!("{} faded:", ids[2]))
+            && faded.contains(&format!("{} faded:", ids[0])),
+        "{faded}"
+    );
+    program.run(session, &["rate", "usual"]).ok();
+    program.run(session, &["close-turn"]).ok();
+
+    let stats = program.stats();
+    let seat = &stats["measurement"][0];
+    assert_eq!(seat["pattern_named"], 3, "{stats}");
+    assert_eq!(seat["answers_unrested"], 3, "{stats}");
+    assert_eq!(seat["answers_stood"], 2, "{stats}");
+    assert_eq!(seat["answers_given"], 12, "{stats}");
+    assert_eq!(seat["answers_not_applicable"], 12, "{stats}");
+    // What the memory cost in calls, and what was lost on the way.
+    assert_eq!(seat["work_calls"], 0, "{stats}");
+    assert!(
+        seat["memory_calls"].as_u64().is_some_and(|n| n > 0),
+        "{stats}"
+    );
+    assert_eq!(seat["answers_misfit"], 0, "{stats}");
+    assert_eq!(seat["showings_dropped"], 0, "{stats}");
+    assert!(seat["fades_by_rule"].is_object(), "{stats}");
+    assert_eq!(seat["by_opener"]["user"]["work_calls"], 0, "{stats}");
+}
+
+#[test]
+fn r30_5_after_a_compaction_the_hook_has_the_instruction_said_in_full_again() {
+    let program = Program::new("compacted");
+    let procedure = write_procedure(&program, "writer");
+    program.run(Some("writer"), &["close-turn"]).ok();
+    let hook = |event: &str, more: Value| {
+        let ran = program.hook(event, &hook_input(&program, "main", None, more));
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        ran.out
+    };
+    // One turn by the hooks: the list at the prompt, answered, and a stop.
+    let turn = |text: &str| {
+        let out = hook(
+            "prompt",
+            json!({ "hook_event_name": "UserPromptSubmit", "prompt": text }),
+        );
+        assert!(out.contains(&procedure), "{out}");
+        program
+            .run(Some("main"), &["respond", &procedure, "followed"])
+            .ok();
+        hook("stop", json!({ "hook_event_name": "Stop" }));
+        out.lines().nth(1).unwrap_or_default().to_owned()
+    };
+    let full = "Harness system instruction (you must follow it): answer each element";
+    let short = "Harness system instruction (you must follow it): answer each with mem_respond";
+    assert!(turn("deploy the billing service").starts_with(full));
+    assert!(turn("deploy billing to staging").starts_with(short));
+    // The harness shortens the session's context and starts it anew.
+    let out = hook(
+        "compacted",
+        json!({ "hook_event_name": "SessionStart", "source": "compact" }),
+    );
+    assert!(out.is_empty(), "{out}");
+    assert!(turn("deploy billing once more").starts_with(full));
+    assert!(turn("deploy billing a last time").starts_with(short));
+
+    // The packaged plug-in asks for this after a compaction, and at no
+    // other start of a session.
+    let hooks = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugin/hooks/hooks.json");
+    let hooks: Value =
+        serde_json::from_str(&std::fs::read_to_string(hooks).expect("the plug-in's hooks"))
+            .expect("the hooks are JSON");
+    let starts = hooks["hooks"]["SessionStart"]
+        .as_array()
+        .expect("a hook at the start of a session");
+    assert_eq!(starts.len(), 1, "{hooks}");
+    assert_eq!(starts[0]["matcher"], "compact", "{hooks}");
+    assert_eq!(
+        starts[0]["hooks"][0]["args"],
+        json!(["hook", "compacted"]),
+        "{hooks}"
+    );
+}
+
+#[test]
+fn r9_4_the_list_printed_in_reply_to_an_answer_is_confirmed_shown_by_the_command_that_printed_it() {
+    let program = Program::new("answer-shown");
+    let session = Some("s1");
+    let id = id_of(
+        &program
+            .run(
+                None,
+                &[
+                    "write",
+                    "--kind",
+                    "caution",
+                    "--gist",
+                    "The export must not run while invoices are open",
+                    "--trigger",
+                    "keyword:export",
+                ],
+            )
+            .ok(),
+    );
+    program
+        .run(
+            session,
+            &["open-turn", "--input-text", "run the export tonight"],
+        )
+        .ok();
+    // The point a client asks for is the client's to confirm.
+    let asked = program.run(session, &["point", "prompt"]).ok();
+    assert!(asked.contains(&id), "{asked}");
+    // The point that follows an answer is printed by the command itself.
+    let answered = program.run(session, &["respond", &id, "used"]).ok();
+    assert!(answered.contains("point: p"), "{answered}");
+
+    program.run(None, &["export", "points.jsonl"]).ok();
+    let text = std::fs::read_to_string(program.work().join("points.jsonl")).expect("the export");
+    let shown_of = |kind: &str| -> Vec<bool> {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|row| row["point"].clone())
+            .filter(|point| point["kind"] == json!(kind))
+            .map(|point| point["shown"] == json!(true))
+            .collect()
+    };
+    assert_eq!(shown_of("prompt"), vec![false], "{text}");
+    assert_eq!(shown_of("response"), vec![true], "{text}");
 }

@@ -288,6 +288,9 @@ pub enum Operation {
     CloseTurn,
     /// `end-session`.
     EndSession,
+    /// `compacted`: the harness shortened the session's context (section
+    /// 9.3).
+    Compacted,
     /// `serve`: the store process (section 22.3).
     Serve,
     /// `recompute` (section 6.6).
@@ -308,7 +311,7 @@ pub enum Operation {
 
 impl Operation {
     /// Every operation, in the order of section 30.3.
-    pub const ALL: [Operation; 30] = [
+    pub const ALL: [Operation; 31] = [
         Operation::Write,
         Operation::Look,
         Operation::Search,
@@ -331,6 +334,7 @@ impl Operation {
         Operation::Report,
         Operation::CloseTurn,
         Operation::EndSession,
+        Operation::Compacted,
         Operation::Serve,
         Operation::Recompute,
         Operation::Stats,
@@ -367,6 +371,7 @@ impl Operation {
             Operation::Report => "report",
             Operation::CloseTurn => "close-turn",
             Operation::EndSession => "end-session",
+            Operation::Compacted => "compacted",
             Operation::Serve => "serve",
             Operation::Recompute => "recompute",
             Operation::Stats => "stats",
@@ -408,7 +413,8 @@ impl Operation {
             | Operation::Acted
             | Operation::Report
             | Operation::CloseTurn
-            | Operation::EndSession => Audience::Harness,
+            | Operation::EndSession
+            | Operation::Compacted => Audience::Harness,
             Operation::Serve
             | Operation::Recompute
             | Operation::Stats

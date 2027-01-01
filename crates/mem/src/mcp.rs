@@ -199,6 +199,16 @@ impl ToolServer {
             crate::home::seat_outside_session(&mut args, None);
         }
         let outcome = client.ask(&caller, op.as_str(), args);
+        // The reply carries the lines of a point to the model, and no hook
+        // prints them: the point is confirmed shown here (section 9.4).
+        // Left unconfirmed, its elements would be offered a second time at
+        // the next action.
+        if op != Operation::Point
+            && let Ok(Ok(result)) = &outcome
+            && let Some(point) = result["point"].as_str()
+        {
+            let _ = client.ask(&caller, "shown", json!({ "point": point }));
+        }
         if caller.session.is_some() {
             self.session = caller.session;
         }

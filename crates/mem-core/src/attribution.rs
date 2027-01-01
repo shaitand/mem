@@ -520,9 +520,10 @@ pub fn attribute_turn(
             cancel_to.get(&node).copied(),
             command_count.get(&node).copied().unwrap_or(0),
         );
-        if set_aside(&occasion) || occasion.context_of.is_some() {
-            // Answered as having no bearing on the work: it is not in
-            // hand, whatever thought the answer took (section 7.3). Nor
+        if unused(&occasion) || occasion.context_of.is_some() {
+            // Answered as having no bearing on the work, or as seen and
+            // no more: it is not in hand, whatever thought the answer
+            // took (section 7.3). Nor
             // is one that is only being looked back at: that thought is
             // about an earlier turn, not the work in hand (section 14.1).
             turn.context
@@ -782,6 +783,27 @@ pub fn measured_nodes(occasions: &[OccasionRecord]) -> BTreeSet<NodeId> {
 /// other entry (sections 7.3 and 14).
 pub fn set_aside(occasion: &OccasionRecord) -> bool {
     occasion.response == Some(mem_types::Response::NotApplicable)
+}
+
+/// Whether the occasion's answer says the element was seen and no more:
+/// `note`, or an answer that does not fit the element's kind (section 12).
+pub fn seen_only(occasion: &OccasionRecord) -> bool {
+    occasion.misfit || occasion.response == Some(mem_types::Response::Note)
+}
+
+/// Whether the element was not used in the work of the occasion's turn:
+/// it was set aside or only seen. Such an element is not in hand, and its
+/// attention adds to no other entry (sections 7.3 and 14).
+pub fn unused(occasion: &OccasionRecord) -> bool {
+    set_aside(occasion) || seen_only(occasion)
+}
+
+/// Whether an answer, by itself, says the element was not used.
+pub fn unused_answer(response: mem_types::Response) -> bool {
+    matches!(
+        response,
+        mem_types::Response::NotApplicable | mem_types::Response::Note
+    )
 }
 
 /// What the shares of a turn are taken of (section 11, "Share"): all the
